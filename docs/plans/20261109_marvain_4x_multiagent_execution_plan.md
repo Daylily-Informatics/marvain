@@ -2,9 +2,19 @@
 
 **Revision:** 1  
 **Prepared:** 9 November 2026  
-**Status:** DEPLOYED space-scoped saved moments in 4.0.23. Chrome delivery is ready; grant creation and attended snapshot/clip acceptance remain pending. No capture was activated automatically.
+**Status:** ENROLLING THE SISTER. User resumed Marvain on 12 November and narrowed the task to his sister. Her record and user-saved consent exist; face/voice uploads are awaiting user action. Production remains 4.0.23.
 
 ## Current continuation state
+
+12 November 2026: user requested restarting Marvain to register two dogs and his sister, supplied names, then clarified “lets just regsiter my sister.” Focus only on the sister's enrollment. Owning Marvain worker-status returned desired=1, running=1, pending=0; no AWS restart, rebuild or deployment was required. Existing 4.0.23 Hub/responder and pinned 4.0.19 recognition remain the release baseline.
+
+Production: lsmc/account 108782052779/us-east-2/stack marvain4-prod. Config: /Users/jmajor/.config/marvain/marvain-lsmc-us-east-2.yaml. Repo: /Users/jmajor/.codex/worktrees/marvain-interactive-resume/marvain, branch codex/marvain-interactive-resume. No source changes, tests, new release, remote publication or new schedule in this enrollment task.
+
+Native Dogs UI returned successful registration for both requested dogs before the scope narrowed; no photos uploaded. Those records remain and must not be deleted automatically. The user saved the sister's Global/Voice/Face/Recording consent with no expiry, as shown by the native People & Consent page. The user also joined Live Session in tab 762570141, session 0da247ce-3089-444b-9ab3-9efd50c41deb: responder 4.0.23 ready, Camera/agent vision on and Mic Off. Later browser inventory showed that the live, dogs and enrollment tabs were all closed; no active live-session state is now inferred. Reopened the existing sister record in Chrome LSMC tab 762570146 at https://1kuwpk5zj7.execute-api.us-east-2.amazonaws.com/prod/people, Enroll dialog with laptop selected; marked handoff. No camera/microphone activation, biometric grant, sample capture or reference approval was performed by the agent. No upload receipt has been observed or supplied yet.
+
+Pending user action: face Start Camera -> Snapshot -> Upload with the sister alone in frame, and optional voice Start -> read prompted sentences for 15–20 seconds -> Stop -> Upload. An asynchronous question requests each upload result. Next: observe upload receipts and guide explicit proposal approval in Recognition. Approval and a fresh recognition result remain distinct from creating the person record. Do not claim enrollment before its actual receipt. Existing Saved moments and broader two-location/multi-actor acceptance remain pending as recorded below.
+
+## Prior 4.0.23 continuation — 11 November 2026
 
 11 November 2026: implementing John's request for per-space modes and explicit grants to save snapshots and short video clips. John selected “On request or a relevant event; no continuous recording.” Feature name: Saved moments. Modes: Off / Snapshots / Snapshots + silent clips, with an owner-selected maximum of 3, 5 or 10 seconds. No periodic capture, camera scan or look-back buffer. Existing separately authorized enabled-session archival is unchanged and labelled separately. No grant has been activated and no media captured for this feature.
 
