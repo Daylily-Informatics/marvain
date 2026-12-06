@@ -1,4 +1,4 @@
-"""Read-only inspection of an explicitly selected Marvain deployment target."""
+"""Inspect and operate an explicitly selected Marvain deployment target."""
 from __future__ import annotations
 
 from typing import Any
@@ -731,6 +731,74 @@ def google_auth_status(*, ctx: Any, source_secret_arn: str | None = None) -> dic
                 "deleted_date": deleted.isoformat() if deleted else None,
                 "current_version": any("AWSCURRENT" in stages for stages in source_metadata.get("VersionIdsToStages", {}).values())}
     return status
+
+
+def scale_hosted_worker(*, ctx: Any, count: int) -> dict[str, Any]:
+    """Change only the selected hosted responder's ECS replica count."""
+    from marvain_cli.ops import aws_stack_outputs
+
+    outputs = aws_stack_outputs(ctx, dry_run=False)
+    cluster = outputs.get("AgentWorkerClusterName")
+    service_name = outputs.get("AgentWorkerServiceName")
+    if not cluster or not service_name:
+        raise ConfigError("Selected stack is missing its hosted worker cluster or service output")
+
+    ecs = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("ecs")
+    service = ecs.update_service(cluster=cluster, service=service_name, desiredCount=count)["service"]
+    if service["runningCount"] != service["desiredCount"] or len(service["deployments"]) != 1:
+        ecs.get_waiter("services_stable").wait(cluster=cluster, services=[service_name])
+    return {"service": service["serviceName"], "desired": service["desiredCount"], "status": "stable"}
+
+
+def database_power(*, ctx: Any, action: str) -> dict[str, str]:
+    """Operate the selected deployment's Aurora cluster without replacing it."""
+    from marvain_cli.ops import aws_stack_outputs
+
+    if action not in {"start", "stop", "status"}:
+        raise ConfigError("Database action must be start, stop or status")
+    outputs = aws_stack_outputs(ctx, dry_run=False)
+    arn = outputs.get("DbClusterArn", "")
+    match = re.fullmatch(r"arn:[^:]+:rds:[^:]+:[0-9]{12}:cluster:(.+)", arn)
+    if match is None:
+        raise ConfigError("Selected stack requires a DbClusterArn output")
+    cluster_id = match.group(1)
+
+    rds = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds")
+    if action == "start":
+        cluster = rds.start_db_cluster(DBClusterIdentifier=cluster_id)["DBCluster"]
+    elif action == "stop":
+        cluster = rds.stop_db_cluster(DBClusterIdentifier=cluster_id)["DBCluster"]
+    else:
+        cluster = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0]
+    receipt = {"cluster": cluster["DBClusterIdentifier"], "status": cluster["Status"]}
+    restart_at = cluster.get("AutomaticRestartTime")
+    if restart_at is not None:
+        receipt["automatic_restart_at"] = restart_at.isoformat()
+    return receipt
+
+
+def set_database_schedule(*, ctx: Any, logical_id: str, enabled: bool) -> dict[str, str]:
+    """Set one selected stack-owned database schedule and report its prior state."""
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    resource = session.client("cloudformation").describe_stack_resource(
+        StackName=ctx.env.stack_name, LogicalResourceId=logical_id
+    )["StackResourceDetail"]
+    if resource["ResourceType"] != "AWS::Events::Rule":
+        raise ConfigError("Selected logical resource is not an EventBridge rule")
+
+    events = session.client("events")
+    name = resource["PhysicalResourceId"]
+    rule = events.describe_rule(Name=name)
+    previous_state = rule["State"]
+    enabled_state = "ENABLED" if enabled else "DISABLED"
+    if not rule.get("ScheduleExpression") or previous_state not in {"ENABLED", "DISABLED"}:
+        raise ConfigError("Selected rule is not a standard EventBridge schedule")
+    if previous_state != enabled_state:
+        if enabled:
+            events.enable_rule(Name=name)
+        else:
+            events.disable_rule(Name=name)
+    return {"logical_id": logical_id, "name": name, "previous_state": previous_state, "state": enabled_state}
 
 
 def start_builder(*, ctx: Any) -> dict[str, str]:

@@ -336,6 +336,45 @@ def deployment_builder_power_state() -> None:
         raise ClickException(str(exc)) from exc
 
 
+def deployment_worker_scale(count: int = Option(..., "--count", min=0, max=10)) -> None:
+    """Scale the selected hosted responder and wait for ECS stability."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import scale_hosted_worker
+
+    try:
+        _json(scale_hosted_worker(ctx=_load(), count=count))
+    except (BotoCoreError, ClientError, ConfigError, OSError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_database_power(action: str = Option(..., "--action", help="start, stop or status")) -> None:
+    """Start, temporarily stop or read the state of the selected Aurora cluster."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import database_power
+
+    try:
+        _json(database_power(ctx=_load(), action=action))
+    except (BotoCoreError, ClientError, ConfigError, OSError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_database_schedule(
+    logical_id: str = Option(..., "--logical-id"),
+    enabled: bool = Option(..., "--enable/--disable"),
+) -> None:
+    """Enable or disable one explicitly selected stack-owned database schedule."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import set_database_schedule
+
+    try:
+        _json(set_database_schedule(ctx=_load(), logical_id=logical_id, enabled=enabled))
+    except (BotoCoreError, ClientError, ConfigError, OSError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
 def deployment_initialize_prefixes(
     target_profile: str = Option(..., "--target-profile"), target_region: str = Option(..., "--target-region"),
     host: str = Option(..., "--host"), port: int = Option(..., "--port"), database: str = Option(..., "--database"),
@@ -1171,7 +1210,7 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
     register_group_commands(
         registry,
         "deployment",
-        "Read-only deployment target inspection.",
+        "Inspect and operate the selected deployment.",
         [
             ("inspect", deployment_inspect, required_policy(supports_json=True)),
             ("google-auth-status", deployment_google_auth_status, required_policy(supports_json=True)),
@@ -1183,6 +1222,9 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("start-builder", deployment_start_builder, required_policy(mutates_state=True, supports_json=True)),
             ("stop-builder", deployment_stop_builder, required_policy(mutates_state=True, supports_json=True)),
             ("builder-power-state", deployment_builder_power_state, required_policy(supports_json=True)),
+            ("worker-scale", deployment_worker_scale, required_policy(mutates_state=True, long_running=True, supports_json=True)),
+            ("database-power", deployment_database_power, required_policy(mutates_state=True, supports_json=True)),
+            ("database-schedule", deployment_database_schedule, required_policy(mutates_state=True, supports_json=True)),
             ("complete-target", deployment_complete_target, required_policy(mutates_state=True)),
             ("publish-image", deployment_publish_image, required_policy(mutates_state=True, long_running=True, supports_json=True)),
             ("repair-builder-push", deployment_repair_builder_push, required_policy(mutates_state=True, supports_json=True)),
