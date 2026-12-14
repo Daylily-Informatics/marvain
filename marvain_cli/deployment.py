@@ -1249,6 +1249,35 @@ def upgrade_aurora(*, ctx: Any, cluster: str, version: str, cluster_group: str, 
             "request_id": result["ResponseMetadata"]["RequestId"]}
 
 
+def await_upgrade(*, ctx: Any, version: str, started_at: str) -> dict[str, str]:
+    """Wait for an accepted RDS engine change. Surface failed or cancelled upgrades."""
+    from datetime import datetime
+    from time import sleep
+
+    from marvain_cli.ops import aws_stack_outputs
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    started = datetime.fromisoformat(started_at)
+    if started.tzinfo is None:
+        raise ConfigError("Specify the upgrade request time with an explicit UTC offset")
+    cluster = aws_stack_outputs(ctx, dry_run=False)["DbClusterArn"].split(":cluster:")[-1]
+    rds = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds")
+    while True:
+        current = rds.describe_db_clusters(DBClusterIdentifier=cluster)["DBClusters"][0]
+        state = current["Status"]
+        if state == "available" and current["EngineVersion"] == version:
+            return {"cluster": cluster, "version": version, "status": state}
+        if state.startswith(("failed", "incompatible", "inaccessible", "deleting", "restore-error")):
+            raise ConfigError(f"Aurora upgrade ended in {state} for {cluster}")
+        if state == "available" and not current.get("PendingModifiedValues", {}).get("EngineVersion"):
+            events = rds.describe_events(SourceType="db-cluster", SourceIdentifier=cluster, StartTime=started)
+            for event in events["Events"]:
+                message = event["Message"]
+                if re.search(r"upgrade|precheck", message, re.I) and re.search(r"fail|cancel|abort|unable", message, re.I):
+                    raise ConfigError(f"RDS reported an unsuccessful upgrade for {cluster}: {message}")
+        sleep(30)
+
+
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:
     """Read provider recovery limits and the exact resumption settings for Marvain's write paths."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)

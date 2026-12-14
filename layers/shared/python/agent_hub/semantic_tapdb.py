@@ -232,11 +232,94 @@ def validate_marvain_template_pack() -> TemplateValidationResult:
     )
 
 
+def _marvain_operator_config(*, config_path: Path, cluster: str, profile: str, region: str) -> dict[str, Any]:
+    from daylily_tapdb.cli.db_config import get_db_config
+
+    if not config_path.is_absolute():
+        raise ValueError("Operator config requires an absolute path")
+    cfg = get_db_config(config_path=config_path)
+    expected = {
+        "engine_type": "aurora", "cluster_identifier": cluster, "region": region, "aws_profile": profile,
+        "client_id": "marvain", "domain_code": MARVAIN_TAPDB_DOMAIN_CODE, "owner_repo_name": MARVAIN_TAPDB_OWNER_REPO,
+        "schema_name": "public", "database": "agenthub", "operator_user": "agenthub",
+    }
+    for name, value in expected.items():
+        if cfg[name] != value:
+            raise ValueError(f"Marvain operator target mismatch for {name}")
+    return cfg
+
+
+def bind_hosted_runtime(
+    *, config_path: Path, receipt: Path, cluster: str, profile: str, region: str, apply: bool,
+) -> dict[str, Any]:
+    """Use the hosted scope identity with the operator's explicit private connection settings."""
+    from daylily_tapdb.runtime_principal import bind_runtime_principal
+
+    cfg = _marvain_operator_config(config_path=config_path, cluster=cluster, profile=profile, region=region)
+    if cfg["user"] != "marvain_tapdb_runtime" or cfg["issuance_profile"] != MARVAIN_TAPDB_ISSUANCE_PROFILE:
+        raise ValueError("Select the dedicated Marvain runtime and hosted issuance profile")
+    if not cfg["allow_global_claims"] or cfg["tenant_id"]:
+        raise ValueError("Marvain Hub and writer require their configured global scope")
+    hosted = dict(cfg, config_path=str(MARVAIN_TAPDB_HOSTED_CONFIG))
+    result = bind_runtime_principal(hosted, apply=apply, receipt_path=receipt)
+    return {
+        "cluster": cluster, "operator_config": str(config_path), "status": result["status"],
+        "scope": result["scope"], "role": cfg["user"], "grant_count": len(result["grants"]),
+        "receipt": str(receipt.with_name(receipt.stem + ".result.json") if apply else receipt),
+        "database_revokes": result["database_revokes"],
+    }
+
+
+def seed_preserved_templates(
+    *, config_path: Path, attribution_path: Path, cluster: str, profile: str, region: str, apply: bool,
+) -> dict[str, Any]:
+    """Seed core and Marvain definitions before the separate receipt-bound runtime bind."""
+    from daylily_tapdb.issuance import profile_from_config
+    from daylily_tapdb.runtime_principal import operator_connection
+    from daylily_tapdb.security_context import (
+        Attribution, TapdbTransactionContext, apply_transaction_context, assert_operator_role,
+    )
+    from daylily_tapdb.templates.loader import (
+        find_tapdb_core_config_dir, resolve_seed_config_dirs, seed_templates, validate_template_configs,
+    )
+    from sqlalchemy.orm import Session
+
+    cfg = _marvain_operator_config(config_path=config_path, cluster=cluster, profile=profile, region=region)
+    if not attribution_path.is_absolute() or cfg["issuance_profile"] != MARVAIN_TAPDB_ISSUANCE_PROFILE:
+        raise ValueError("Require an absolute attribution path and the hosted issuance profile")
+    actor = Attribution(**json.loads(attribution_path.read_text(encoding="utf-8")))
+    issuance = profile_from_config(cfg)
+    templates, issues = validate_template_configs(
+        resolve_seed_config_dirs(MARVAIN_TAPDB_TEMPLATE_DIR), strict=True, issuance_profile=issuance,
+    )
+    errors = [issue.message for issue in issues if issue.level == "error"]
+    if errors or not templates:
+        raise ValueError(f"Cannot load the preserved installation's template pack: {errors}")
+    result = {"cluster": cluster, "templates": len(templates), "operation_id": actor.operation_id}
+    if not apply:
+        return {**result, "status": "planned"}
+    context = TapdbTransactionContext(
+        config_identity=cfg["config_path"], schema_name=cfg["schema_name"], domain_code=cfg["domain_code"],
+        owner_repo_name=cfg["owner_repo_name"], tenant_id=None, actor=actor.service_identity, attribution=actor,
+    )
+    with operator_connection(cfg, isolation_level="REPEATABLE READ") as connection:
+        assert_operator_role(connection, schema_name=cfg["schema_name"], operator_user=cfg["operator_user"])
+        apply_transaction_context(connection, context, assert_runtime_role=False)
+        with Session(bind=connection) as session, session.begin():
+            summary = seed_templates(
+                session, templates, overwrite=False, core_config_dir=find_tapdb_core_config_dir(),
+                domain_code=cfg["domain_code"], owner_repo_name=cfg["owner_repo_name"],
+                domain_registry_path=Path(cfg["domain_registry_path"]),
+                prefix_registry_path=Path(cfg["prefix_ownership_registry_path"]),
+                issuance_profile=issuance, governance_authorization=cfg.get("governance_authorization"),
+            )
+    return {**result, "status": "applied", "inserted": summary.inserted, "skipped": summary.skipped}
+
+
 def adopt_writer_results(
     *, config_path: Path, attribution_path: Path, cluster: str, profile: str, region: str, apply: bool,
 ) -> dict[str, Any]:
     """Carry forward processed writer results before traffic resumes, in one operator transaction."""
-    from daylily_tapdb.cli.db_config import get_db_config
     from daylily_tapdb.models.outbox import inbox_message
     from daylily_tapdb.runtime_principal import operator_connection
     from daylily_tapdb.security_context import (
@@ -247,15 +330,7 @@ def adopt_writer_results(
 
     if not config_path.is_absolute() or not attribution_path.is_absolute():
         raise ValueError("Operator config and attribution require absolute paths")
-    cfg = get_db_config(config_path=config_path)
-    expected = {
-        "engine_type": "aurora", "cluster_identifier": cluster, "region": region, "aws_profile": profile,
-        "client_id": "marvain", "domain_code": MARVAIN_TAPDB_DOMAIN_CODE, "owner_repo_name": MARVAIN_TAPDB_OWNER_REPO,
-        "schema_name": "public", "database": "agenthub", "operator_user": "agenthub",
-    }
-    for name, value in expected.items():
-        if cfg[name] != value:
-            raise ValueError(f"Marvain operator target mismatch for {name}")
+    cfg = _marvain_operator_config(config_path=config_path, cluster=cluster, profile=profile, region=region)
     attribution = Attribution(**json.loads(attribution_path.read_text(encoding="utf-8")))
     context = TapdbTransactionContext(
         config_identity=cfg["config_path"], schema_name=cfg["schema_name"], domain_code=cfg["domain_code"],
