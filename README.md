@@ -133,7 +133,17 @@ does not undo the database conversion. Never reopen the previous Hub or
 responder against an incompatible schema.
 
 Use the original stack events to identify both the first deployment error
-and any failure to reverse changes. For example, a change set that only
+and any failure to reverse changes. Use the UTC start of each operation
+to isolate the affected resources. The command omits resource properties.
+Treat service error text as private operational evidence.
+
+```bash
+marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" \
+  --profile "$OPERATOR_PROFILE" --region "$REGION" deployment stack-failures \
+  --started-at "$STARTED_AT"
+```
+
+For example, a change set that only
 references existing queues and the Aurora cluster can still require
 `sqs:GetQueueAttributes` and `rds:DescribeDBClusters` on the execution
 role. Use `marvain deployment resource-ids` with the explicit operator
@@ -150,8 +160,11 @@ marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" \
 
 Resolve the rollback failure with the administrator before using `--apply`.
 Restoring a role's previous configuration can require removing a newly
-attached boundary. Limit any temporary recovery authority to the affected
-roles and specific boundary and remove it after use. Obtain approval for
+attached boundary. After removing it, a policy conditioned on that boundary
+cannot restore the previous inline policy. Review both
+`iam:DeleteRolePermissionsBoundary` and `iam:PutRolePolicy` for the
+specific affected roles with the administrator. Do not leave recovery
+exceptions in the normal deployment role. Obtain approval for
 the rollback's resource changes. The command continues the rollback
 without forcing completion, skipping resources or passing a new role.
 The request ID records submission. Follow the stack through

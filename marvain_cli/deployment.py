@@ -1403,6 +1403,29 @@ def continue_rollback(*, ctx: Any, record: Path, apply: bool) -> dict[str, str]:
     return {**result, "status": "submitted", "request_id": response["ResponseMetadata"]["RequestId"]}
 
 
+def deployment_failures(*, ctx: Any, started_at: str) -> dict[str, Any]:
+    """Return stack failures since the deployment start without exposing event resource properties."""
+    from datetime import datetime
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    start = datetime.fromisoformat(started_at)
+    if start.tzinfo is None:
+        raise ConfigError("Supply a timestamp with a UTC offset")
+    cfn = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("cloudformation")
+    failures = []
+    result = {"stack": ctx.env.stack_name, "failures": failures}
+    for page in cfn.get_paginator("describe_stack_events").paginate(StackName=ctx.env.stack_name):
+        for event in page["StackEvents"]:
+            if event["Timestamp"] < start:
+                return result
+            if event["ResourceStatus"].endswith("_FAILED"):
+                failures.append({
+                    "time": event["Timestamp"].isoformat(), "logical_id": event["LogicalResourceId"],
+                    "status": event["ResourceStatus"], "reason": event.get("ResourceStatusReason"),
+                })
+    return result
+
+
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:
     """Read provider recovery limits and the exact resumption settings for Marvain's write paths."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)

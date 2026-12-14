@@ -733,6 +733,20 @@ def deployment_continue_rollback(
     return Plan(execute, {"stack": ctx.env.stack_name, "record": record, "apply": apply})
 
 
+def deployment_failures_cmd(
+    started_at: str = Option(..., "--started-at", help="Start of the update or rollback with UTC offset."),
+) -> None:
+    """Read CloudFormation failure reasons for the selected operation interval."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import deployment_failures
+
+    try:
+        _json(deployment_failures(ctx=_load(), started_at=started_at))
+    except (BotoCoreError, ClientError, ConfigError, ValueError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
 def deployment_maintenance_inputs() -> None:
     """Capture Aurora recovery settings, writer resources and original service states without pausing traffic."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1637,6 +1651,7 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("upgrade-diagnostics", deployment_upgrade_diagnostics, required_policy(supports_json=True)),
             ("aurora-capacity", deployment_aurora_capacity, required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("continue-rollback", deployment_continue_rollback, required_policy(mutates_state=True, supports_json=True), apply_plan),
+            ("stack-failures", deployment_failures_cmd, required_policy(supports_json=True)),
             ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
