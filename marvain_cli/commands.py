@@ -781,6 +781,26 @@ def deployment_retirement_consumers() -> None:
         raise ClickException(str(exc)) from exc
 
 
+def deployment_retirement_references(regions: list[str] = Option(..., "--scan-region")) -> None:
+    """Find deployment references across explicit regions without emitting configuration values."""
+    from botocore.exceptions import BotoCoreError, ClientError
+    from marvain_cli.deployment import retirement_references
+    try:
+        _json(retirement_references(ctx=_load(), regions=regions))
+    except (BotoCoreError, ClientError, ConfigError, KeyError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_retirement_network() -> None:
+    """List VPC interfaces and active peering for this stack family."""
+    from botocore.exceptions import BotoCoreError, ClientError
+    from marvain_cli.deployment import retirement_network
+    try:
+        _json(retirement_network(ctx=_load()))
+    except (BotoCoreError, ClientError, ConfigError, KeyError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
 def deployment_maintenance_inputs() -> None:
     """Capture Aurora recovery settings, writer resources and original service states without pausing traffic."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1689,6 +1709,8 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("rollback-iam-events", rollback_iam_events_cmd, required_policy(supports_json=True)),
             ("retirement-inventory", deployment_retirement_inventory, required_policy(supports_json=True)),
             ("retirement-consumers", deployment_retirement_consumers, required_policy(supports_json=True)),
+            ("retirement-references", deployment_retirement_references, required_policy(supports_json=True)),
+            ("retirement-network", deployment_retirement_network, required_policy(supports_json=True)),
             ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),

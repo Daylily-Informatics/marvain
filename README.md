@@ -136,6 +136,8 @@ operator=(marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT"
           --profile "$OPERATOR_PROFILE" --region "$REGION" deployment)
 "${operator[@]}" retirement-inventory
 "${operator[@]}" retirement-consumers
+"${operator[@]}" retirement-references --scan-region us-east-2 --scan-region us-east-1
+"${operator[@]}" retirement-network
 ```
 
 The inventory includes the selected stack and names prefixed with its name
@@ -145,7 +147,13 @@ report identifies database owners, logins, current client sessions and
 matching regional CloudFormation parameters. Paused applications may have
 no sessions. Shared credentials, hard-coded clients and historical users
 cannot be excluded by this report. Check the deployed template for internal
-references. Present affected resources, users, retention and unresolved
+references. The references command lists stacks named for Marvain and
+looks for stack imports, parameter and output references, and Lambda
+environment or layer references across the supplied regions. It reports
+names only. The network command lists VPC interfaces and active peerings
+in the selected deployment region. Neither covers external OAuth clients,
+third-party integrations or all access through shared AWS accounts.
+Present affected resources, users, retention and unresolved
 dependencies before asking for destructive approval. Neither command
 deletes anything or authorizes a teardown.
 

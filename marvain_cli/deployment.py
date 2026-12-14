@@ -1534,6 +1534,87 @@ def retirement_consumers(*, ctx: Any) -> dict[str, Any]:
     }
 
 
+def retirement_references(*, ctx: Any, regions: list[str]) -> dict[str, Any]:
+    """Find named stacks and references to this deployment in selected regional inventories."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    root = ctx.env.stack_name
+    origin = session.client("cloudformation").describe_stacks(StackName=root)["Stacks"][0]
+    needles = {root, *(o["OutputValue"] for o in origin["Outputs"] if o["OutputKey"] in {
+        "HubApiUrl", "CognitoUserPoolId", "WsApiEndpoint", "MarvainAuroraEndpoint",
+        "WsConnectionsTableName", "WsSubscriptionsTableName", "DbClusterArn",
+    })}
+    for row in _stack_resources(session.client("cloudformation"), root).values():
+        if row[0] in {"AWS::ApiGateway::RestApi", "AWS::ApiGatewayV2::Api", "AWS::Cognito::UserPool"}:
+            needles.add(row[1])
+
+    def matches(value: Any) -> bool:
+        return any(n and n in str(value) for n in needles)
+
+    result = {}
+    for region in regions:
+        cfn = session.client("cloudformation", region_name=region)
+        own, references, functions, imports = [], [], [], []
+        for page in cfn.get_paginator("describe_stacks").paginate():
+            for stack in page["Stacks"]:
+                name = stack["StackName"]
+                if "marvain" in name.lower():
+                    own.append((name, stack["StackStatus"]))
+                if region == ctx.env.aws_region and (name == root or name.startswith(root + "-")):
+                    for item in stack.get("Outputs", []):
+                        if item.get("ExportName"):
+                            for group in cfn.get_paginator("list_imports").paginate(ExportName=item["ExportName"]):
+                                imports.extend(group["Imports"])
+                elif matches(stack.get("Parameters", [])) or matches(stack.get("Outputs", [])):
+                    references.append(name)
+        for page in session.client("lambda", region_name=region).get_paginator("list_functions").paginate():
+            for fn in page["Functions"]:
+                if region == ctx.env.aws_region and fn["FunctionName"].startswith(root + "-"):
+                    continue
+                if matches(fn.get("Environment", {}).get("Variables", {})) or matches(fn.get("Layers", [])):
+                    functions.append(fn["FunctionName"])
+        result[region] = {"named_stacks": own, "stack_references": references,
+                          "stack_importers": sorted(set(imports)), "lambda_references": functions}
+    return result
+
+
+def retirement_network(*, ctx: Any) -> dict[str, Any]:
+    """List network attachments to VPCs owned by the selected stack family."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    cfn = session.client("cloudformation")
+    ec2 = session.client("ec2")
+    root = ctx.env.stack_name
+    networks = {}
+    for page in cfn.get_paginator("list_stacks").paginate():
+        for stack in page["StackSummaries"]:
+            name = stack["StackName"]
+            if stack["StackStatus"] == "DELETE_COMPLETE" or (name != root and not name.startswith(root + "-")):
+                continue
+            for group in cfn.get_paginator("list_stack_resources").paginate(StackName=stack["StackId"]):
+                for row in group["StackResourceSummaries"]:
+                    if row["ResourceType"] == "AWS::EC2::VPC" and row.get("PhysicalResourceId"):
+                        networks[row["PhysicalResourceId"]] = {"stack": name, "interfaces": [], "peers": []}
+    for vpc, info in networks.items():
+        for page in ec2.get_paginator("describe_network_interfaces").paginate(
+            Filters=[{"Name": "vpc-id", "Values": [vpc]}]
+        ):
+            for item in page["NetworkInterfaces"]:
+                info["interfaces"].append({
+                    "type": item["InterfaceType"], "description": item.get("Description"),
+                    "instance": item.get("Attachment", {}).get("InstanceId"),
+                    "groups": [g["GroupName"] for g in item["Groups"]],
+                })
+        for side in ("requester", "accepter"):
+            for page in ec2.get_paginator("describe_vpc_peering_connections").paginate(
+                Filters=[{"Name": side + "-vpc-info.vpc-id", "Values": [vpc]}]
+            ):
+                for peer in page["VpcPeeringConnections"]:
+                    if peer["Status"]["Code"] == "active":
+                        info["peers"].append(peer["VpcPeeringConnectionId"])
+    return networks
+
+
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:
     """Read provider recovery limits and the exact resumption settings for Marvain's write paths."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
