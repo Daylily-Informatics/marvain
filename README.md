@@ -73,7 +73,13 @@ the supported Aurora writer patch. Manage the engine outside SAM.
 3. The writer commits the resulting identifier in the TapDB inbox before
    committing operational status. A redelivery reuses that result. Before
    switching, reconcile old processed receipts with their written projections
-   through the TapDB ORM. Missing results require explicit adoption.
+   through the TapDB ORM. The operator-only command
+   `marvain deployment adopt-writer-results --operator-config "$OPERATOR_CONFIG" --attribution "$ACTOR" --cluster "$CLUSTER"`
+   plans in a read-only transaction. Under the preserved migration's
+   maintenance authority, after quiescence and before activating the writer,
+   apply the same operation with an attributed write and `--apply`. A missing
+   or conflicting projection aborts the transaction. Reruns leave adopted
+   receipts alone. This procedure never reconstructs an identifier.
    Dot stays disabled unless separately provisioned. Enabling it needs
    an independent tenant binding and transport login, plus explicit grants on
    the two Dot event tables for the service and writer.

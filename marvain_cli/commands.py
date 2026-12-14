@@ -463,6 +463,33 @@ def deployment_resource_ids() -> None:
         raise ClickException(str(exc)) from exc
 
 
+def deployment_adopt_writer_results(
+    operator_config: str = Option(..., "--operator-config"),
+    attribution: str = Option(..., "--attribution"),
+    cluster: str = Option(..., "--cluster"),
+    apply: bool = Option(False, "--apply", help="Apply after the old writers are quiesced, before activation."),
+) -> CommandPlan:
+    """Plan or adopt processed writer results from their original Marvain projections."""
+    from agent_hub.semantic_tapdb import adopt_writer_results
+    from marvain_cli.deployment import _require_operator
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+            if not cluster.startswith(ctx.env.stack_name + "-auroracluster-"):
+                raise ConfigError("Select the Aurora cluster for this Marvain stack")
+            _json(adopt_writer_results(
+                config_path=Path(operator_config), attribution_path=Path(attribution), cluster=cluster,
+                profile=ctx.env.aws_profile, region=ctx.env.aws_region, apply=apply,
+            ))
+        except (ConfigError, OSError, ValueError, RuntimeError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "cluster": cluster, "apply": apply})
+
+
 def deployment_grant_operational_access() -> CommandPlan:
     """Grant Marvain operational tables to its bootstrapped login."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1432,6 +1459,8 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
             ("inventory-failures", deployment_inventory_failures, required_policy(supports_json=True)),
+            ("adopt-writer-results", deployment_adopt_writer_results,
+             required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("grant-operational-access", deployment_grant_operational_access,
              required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("align-public-owner", deployment_align_public_owner,

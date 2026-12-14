@@ -181,6 +181,81 @@ def validate_marvain_template_pack() -> TemplateValidationResult:
     )
 
 
+def adopt_writer_results(
+    *, config_path: Path, attribution_path: Path, cluster: str, profile: str, region: str, apply: bool,
+) -> dict[str, Any]:
+    """Carry forward processed writer results before traffic resumes, in one operator transaction."""
+    from daylily_tapdb.cli.db_config import get_db_config
+    from daylily_tapdb.models.outbox import inbox_message
+    from daylily_tapdb.runtime_principal import operator_connection
+    from daylily_tapdb.security_context import (
+        Attribution, TapdbTransactionContext, apply_transaction_context, assert_operator_role,
+    )
+    from sqlalchemy import select, text
+    from sqlalchemy.orm import Session
+
+    if not config_path.is_absolute() or not attribution_path.is_absolute():
+        raise ValueError("Operator config and attribution require absolute paths")
+    cfg = get_db_config(config_path=config_path)
+    expected = {
+        "engine_type": "aurora", "cluster_identifier": cluster, "region": region, "aws_profile": profile,
+        "client_id": "marvain", "domain_code": MARVAIN_TAPDB_DOMAIN_CODE, "owner_repo_name": MARVAIN_TAPDB_OWNER_REPO,
+        "schema_name": "public", "database": "agenthub", "operator_user": "agenthub",
+    }
+    for name, value in expected.items():
+        if cfg[name] != value:
+            raise ValueError(f"Marvain operator target mismatch for {name}")
+    attribution = Attribution(**json.loads(attribution_path.read_text(encoding="utf-8")))
+    context = TapdbTransactionContext(
+        config_identity=cfg["config_path"], schema_name=cfg["schema_name"], domain_code=cfg["domain_code"],
+        owner_repo_name=cfg["owner_repo_name"], tenant_id=cfg["tenant_id"] or None,
+        allow_global_rows=cfg["allow_global_claims"], additional_tenant_ids=tuple(cfg["additional_tenant_ids"]),
+        actor=attribution.service_identity, attribution=attribution,
+    )
+    selected = select(inbox_message).where(
+        inbox_message.domain_code == cfg["domain_code"],
+        inbox_message.issuer_app_code == cfg["owner_repo_name"],
+        inbox_message.source_domain_code == cfg["domain_code"],
+        inbox_message.source_issuer_app_code == cfg["owner_repo_name"],
+        inbox_message.source_destination == "tapdb_writer",
+        inbox_message.status == "processed",
+    )
+    changed = present = 0
+    with operator_connection(cfg, isolation_level="REPEATABLE READ", read_only=not apply) as connection:
+        assert_operator_role(connection, schema_name=cfg["schema_name"], operator_user=cfg["operator_user"])
+        apply_transaction_context(connection, context, assert_runtime_role=False)
+        # 4.0 committed the operational projection and receipt together. Reuse
+        # that exact agent/key pair, never a target inferred from a payload.
+        projections = {
+            (str(row.agent_id), str(row.idempotency_key)): row.tapdb_euid
+            for row in connection.execute(text("""
+                SELECT agent_id, idempotency_key, tapdb_euid FROM public.semantic_sync_status
+                WHERE status = 'written' AND tapdb_euid IS NOT NULL
+            """))
+        }
+        with Session(bind=connection) as session, session.begin():
+            for message in session.scalars(selected):
+                key = str(message.message_machine_uuid)
+                agent = message.payload["agent_id"]
+                result = projections.get((agent, key))
+                if message.payload["idempotency_key"] != key or not result:
+                    raise ValueError(f"Cannot adopt writer receipt {key} without its exact written projection")
+                metadata = message.json_addl or {}
+                if "marvain_written_id" in metadata:
+                    if metadata["marvain_written_id"] != result:
+                        raise ValueError(f"Conflicting existing result on writer receipt {key}")
+                    present += 1
+                    continue
+                if apply:
+                    message.json_addl = {**metadata, "marvain_written_id": result}
+                changed += 1
+    return {
+        "status": "applied" if apply else "planned", "cluster": cluster,
+        "operation_id": attribution.operation_id, "already_adopted": present,
+        "adopted" if apply else "to_adopt": changed,
+    }
+
+
 def initialize_aurora_schema(*, config_path: Path) -> None:
     """TapDB owns schema, fresh baseline, issuer and runtime grants in one operation."""
     from daylily_tapdb.cli.context import request_config_path
