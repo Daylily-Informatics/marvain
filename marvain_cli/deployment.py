@@ -1426,6 +1426,35 @@ def deployment_failures(*, ctx: Any, started_at: str) -> dict[str, Any]:
     return result
 
 
+def rollback_iam_events(*, ctx: Any, started_at: str) -> dict[str, Any]:
+    """Return IAM operations by the stack role without policy bodies or session identifiers."""
+    from datetime import datetime
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    start = datetime.fromisoformat(started_at)
+    if start.tzinfo is None:
+        raise ConfigError("Supply a timestamp with a UTC offset")
+    stack = ctx.env.stack_name
+    # IAM is global. CloudTrail records its management events in us-east-1.
+    trail = boto3.Session(profile_name=ctx.env.aws_profile, region_name="us-east-1").client("cloudtrail")
+    issuer = f"arn:aws:iam::108782052779:role/{stack}-cloudformation-execution"
+    operations = []
+    for page in trail.get_paginator("lookup_events").paginate(
+        StartTime=start, LookupAttributes=[{"AttributeKey": "EventSource", "AttributeValue": "iam.amazonaws.com"}]
+    ):
+        for row in page["Events"]:
+            event = json.loads(row["CloudTrailEvent"])
+            who = event["userIdentity"].get("sessionContext", {}).get("sessionIssuer", {})
+            if who.get("arn") != issuer:
+                continue
+            role = (event.get("requestParameters") or {}).get("roleName")
+            if role and not role.startswith(stack + "-"):
+                continue
+            operations.append({"time": event["eventTime"], "action": event["eventName"],
+                               "role": role, "request": event.get("requestID"), "error": event.get("errorCode")})
+    return {"stack": stack, "operations": operations}
+
+
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:
     """Read provider recovery limits and the exact resumption settings for Marvain's write paths."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)

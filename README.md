@@ -143,6 +143,24 @@ marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" \
   --started-at "$STARTED_AT"
 ```
 
+If an IAM event reports a missing entity, correlate its request ID with
+CloudTrail before retrying. A prior rollback can remove a boundary and then
+stop while restoring a policy. Retrying the removal against the same role
+can fail even if the role still exists. The operator uses the personal Ohio
+profile to read global IAM events in us-east-1 for the stack execution role.
+CloudTrail delivery can lag stack events. An empty interval is inconclusive.
+
+```bash
+marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" \
+  --profile "$OPERATOR_PROFILE" --region "$REGION" deployment rollback-iam-events \
+  --started-at "$STARTED_AT"
+```
+
+Match each failure to the preceding successful changes. If a boundary
+was already removed, have the administrator restore the expected
+pre-rollback state on the affected roles before continuing. Keep traffic
+paused while the administrator resolves policy drift.
+
 For example, a change set that only
 references existing queues and the Aurora cluster can still require
 `sqs:GetQueueAttributes` and `rds:DescribeDBClusters` on the execution

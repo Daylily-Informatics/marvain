@@ -747,6 +747,20 @@ def deployment_failures_cmd(
         raise ClickException(str(exc)) from exc
 
 
+def rollback_iam_events_cmd(
+    started_at: str = Option(..., "--started-at", help="Start of the update or rollback with UTC offset."),
+) -> None:
+    """List the selected stack execution role's CloudTrail IAM actions since the specified time."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import rollback_iam_events
+
+    try:
+        _json(rollback_iam_events(ctx=_load(), started_at=started_at))
+    except (BotoCoreError, ClientError, ConfigError, ValueError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
 def deployment_maintenance_inputs() -> None:
     """Capture Aurora recovery settings, writer resources and original service states without pausing traffic."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1652,6 +1666,7 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("aurora-capacity", deployment_aurora_capacity, required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("continue-rollback", deployment_continue_rollback, required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("stack-failures", deployment_failures_cmd, required_policy(supports_json=True)),
+            ("rollback-iam-events", rollback_iam_events_cmd, required_policy(supports_json=True)),
             ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
