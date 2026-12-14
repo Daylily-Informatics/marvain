@@ -557,6 +557,7 @@ def deployment_create_database_secret(
 
 
 def deployment_migration_inputs(
+    deployer_profile: str = Option(..., "--deployer-profile", help="Personal SSO deployment profile for IAM lookup."),
     execution_role_name: str = Option(..., "--execution-role-name"),
     target_version: str = Option(..., "--target-version"),
 ) -> None:
@@ -566,7 +567,10 @@ def deployment_migration_inputs(
     from marvain_cli.deployment import migration_inputs
 
     try:
-        result = migration_inputs(ctx=_load(), execution_role_name=execution_role_name, target_version=target_version)
+        result = migration_inputs(
+            ctx=_load(), execution_role_name=execution_role_name, target_version=target_version,
+            deployer_profile=deployer_profile,
+        )
     except (BotoCoreError, ClientError, ConfigError, OSError) as exc:
         raise ClickException(str(exc)) from exc
     _json(result)
@@ -583,6 +587,18 @@ def deployment_await_snapshot(snapshot: str = Option(..., "--snapshot")) -> None
     try:
         _json(await_cluster_snapshot(ctx=_load(), snapshot=snapshot))
     except (BotoCoreError, ClientError, ConfigError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_migration_backlog() -> None:
+    """Report Marvain delivery status and queue depth before switching template coordinates."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import migration_backlog
+
+    try:
+        _json(migration_backlog(ctx=_load()))
+    except (BotoCoreError, ClientError, ConfigError, KeyError) as exc:
         raise ClickException(str(exc)) from exc
 
 
@@ -1481,6 +1497,7 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("worker-scale", deployment_worker_scale, required_policy(mutates_state=True, long_running=True, supports_json=True)),
             ("database-power", deployment_database_power, required_policy(mutates_state=True, supports_json=True)),
             ("await-snapshot", deployment_await_snapshot, required_policy(supports_json=True, long_running=True)),
+            ("migration-backlog", deployment_migration_backlog, required_policy(supports_json=True)),
             ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),

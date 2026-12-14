@@ -18,7 +18,7 @@ from agent_hub.semantic_outbox import (
 )
 from agent_hub.semantic_tapdb import (
     EXTERNAL_REFERENCE_TEMPLATE, TEMPLATE_CODES, DaylilyTapdbSemanticStore, GraphLinkWrite, GraphObjectRef, GraphObjectWrite,
-    validate_marvain_template_pack, write_hosted_tapdb_runtime_config,
+    require_current_template, source_template_params, validate_marvain_template_pack, write_hosted_tapdb_runtime_config,
 )
 from daylily_tapdb.outbox.inbox import (
     get_inbox_message_by_machine_uuid, mark_inbox_processed, mark_inbox_processing, receive_message,
@@ -126,7 +126,7 @@ def _record_semantic_in_session(
 
     instance = store.factory.create_instance(
         session,
-        template_code=template_code,
+        template_code=require_current_template(template_code),
         name=name,
         properties={**properties, "lifecycle_state": lifecycle_state},
         create_children=False,
@@ -201,9 +201,9 @@ def _dispatch_in_session(
             row = operational.execute(text("""SELECT tapdb_euid, status FROM semantic_sync_status
                 WHERE agent_id = CAST(:agent_id AS uuid) AND source_system = :source_system
                   AND source_table = :source_table AND source_id = CAST(:source_id AS uuid)
-                  AND target_template_code = :template"""),
+                  AND target_template_code IN (:template, :historical_template)"""),
                 {"agent_id": source.agent_id, "source_system": source.system, "source_table": source.source_table,
-                 "source_id": source.source_id, "template": template}).one_or_none()
+                 "source_id": source.source_id, **source_template_params(template)}).one_or_none()
             if row is None or row.status != "written" or not row.tapdb_euid:
                 raise RuntimeError("canonical graph source is not yet written")
             return GraphObjectRef(semantic_id=str(row.tapdb_euid))

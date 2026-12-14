@@ -44,8 +44,13 @@ Marvain uses `daylily-tapdb==16.0.0` with the `gui` extra for the Hub.
 Keep the existing Aurora cluster and pool when upgrading. Review
 [TapDB 16 migration](https://github.com/Daylily-Informatics/daylily-tapdb/blob/16.0.0/docs/tapdb-16-release-notes.md)
 with the database owner first. Resolve outstanding writes using the old
-template coordinates and preserve the original history when establishing
-the new `marvain` categories, `MVN` issuance and typed external identifiers.
+template coordinates. Keep issued IDs, lineage and stored template definitions
+unchanged. Marvain reads the 32 exact historical `MVN` definitions from
+4.0.23 and their linked XRF identifiers through the same access policies.
+The Hub and writer resolve operational source receipts under either stored
+coordinate in one query. New records use only the current `marvain` templates
+and typed references. An original command can replay its adopted result.
+Do not submit a previously written source as a new command.
 Fresh schema initialization is for empty databases only.
 
 | Stack input or output | Purpose |
@@ -60,8 +65,11 @@ Use the database owner's native TapDB 16 operator environment and the
 historical registries for adoption. Require PostgreSQL 18.6 tools and
 the supported Aurora writer patch. Manage the engine outside SAM.
 
-1. Run `marvain deployment migration-inputs` with the chosen execution role
-   name and target version. For the specific implicit PostgreSQL schema owner
+1. Run `marvain deployment migration-inputs --deployer-profile "$DEPLOYER_PROFILE" --execution-role-name "$CFN_ROLE_NAME" --target-version 18.6`
+   with the database operator selected through the root CLI option `--profile`.
+   The operator reads Aurora and the stack. Only the personal
+   `MarvainOhioDeployer` session reads the execution role. A denied lookup
+   leaves the command unsuccessful. For the specific implicit PostgreSQL schema owner
    case, `marvain deployment align-public-owner` names the database owner
    explicitly. It refuses to take another owner's schema.
 2. Create each credential once with `marvain deployment create-database-secret`
@@ -121,8 +129,10 @@ Preserve the receipt and pass its returned snapshot identifier to
 stack, profile and region. The RDS waiter reports when the asynchronous
 snapshot is available. Live snapshots do not contain later writes.
 
-Keep external recovery evidence, quiesce producers and drain work before a
-final capture. Use the [TapDB migration procedure](https://github.com/Daylily-Informatics/daylily-tapdb/blob/16.0.0/docs/operator-migrations.md)
+Keep external recovery evidence. Quiesce producers and drain work before a
+final capture. `marvain deployment migration-backlog` reports the owning
+Marvain projection and outbox states together with approximate SQS counts.
+A quiet SQS queue alone does not establish that a record was written. Use the [TapDB migration procedure](https://github.com/Daylily-Informatics/daylily-tapdb/blob/16.0.0/docs/operator-migrations.md)
 for the logical backup, native fences and historical adoption. An Aurora
 major upgrade cannot be reverted in place. Restoring a snapshot creates a
 separate cluster. Keep the original protected and reconcile identifiers

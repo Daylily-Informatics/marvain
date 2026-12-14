@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException
 from agent_hub.memberships import check_agent_permission
 from agent_hub.semantic_outbox import enqueue_semantic_graph, GraphSourceRef
-from agent_hub.semantic_tapdb import TEMPLATE_CODES, EXTERNAL_REFERENCE_TEMPLATE, GraphObjectWrite, GraphObjectRef, GraphLinkWrite
+from agent_hub.semantic_tapdb import TEMPLATE_CODES, source_template_params, EXTERNAL_REFERENCE_TEMPLATE, GraphObjectWrite, GraphObjectRef, GraphLinkWrite
 from agent_hub.recognition_matching import identify_embedding
 from browser_activation import browser_route
 
@@ -80,8 +80,8 @@ def create_check(db, *, request, user, agent_id, space_id, purpose, target_id, m
     from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore
     actor, _ = resolve_human(store=DaylilyTapdbSemanticStore.from_environment(),user_id=user.user_id,subject=user.cognito_sub)
     linked = db.query("""SELECT tapdb_euid FROM semantic_sync_status WHERE agent_id=:agent::uuid
-        AND source_table='people' AND source_id=:person::uuid AND status='written' AND target_template_code=:template""",
-        {"agent":agent_id,"person":people[0]["person_id"],"template":TEMPLATE_CODES["person"]})
+        AND source_table='people' AND source_id=:person::uuid AND status='written' AND target_template_code IN (:template, :historical_template)""",
+        {"agent":agent_id,"person":people[0]["person_id"],**source_template_params(TEMPLATE_CODES["person"])})
     if len(linked)!=1 or linked[0]["tapdb_euid"]!=actor:
         raise HTTPException(409,"This account needs its canonical person binding reconciled before an identity check")
     for modality in modalities:

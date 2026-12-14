@@ -1050,9 +1050,17 @@ def create_database_secret(*, ctx: Any, purpose: str, username: str) -> dict[str
     return {"secret_arn": result["ARN"], "username": username, "purpose": purpose, "status": "secret_created"}
 
 
-def migration_inputs(*, ctx: Any, execution_role_name: str, target_version: str) -> dict[str, Any]:
-    """Report the owning RDS upgrade paths and the explicitly selected deployment identity."""
+def migration_inputs(
+    *, ctx: Any, execution_role_name: str, target_version: str, deployer_profile: str,
+) -> dict[str, Any]:
+    """Read RDS as the operator and the exact execution role as the restricted deployer."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    if not deployer_profile or deployer_profile in {"lsmc", "default"}:
+        raise ConfigError("Select a named MarvainOhioDeployer SSO profile")
+    deployer = BotocoreSession(profile=deployer_profile).get_scoped_config()
+    if deployer.get("sso_account_id") != "108782052779" or deployer.get("sso_role_name") != "MarvainOhioDeployer":
+        raise ConfigError("Select the MarvainOhioDeployer assignment for account 108782052779")
+    role_session = boto3.Session(profile_name=deployer_profile, region_name=ctx.env.aws_region)
     session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
     stack = session.client("cloudformation").describe_stacks(StackName=ctx.env.stack_name)["Stacks"][0]
     outputs = {row["OutputKey"]: row["OutputValue"] for row in stack["Outputs"]}
@@ -1076,10 +1084,10 @@ def migration_inputs(*, ctx: Any, execution_role_name: str, target_version: str)
         "runtime_secrets": [item["Name"] for page in session.client("secretsmanager").get_paginator(
             "list_secrets").paginate(Filters=[{"Key": "name", "Values": [stack["StackName"] + "/"]}])
             for item in page["SecretList"] if item["Name"].startswith(stack["StackName"] + "/")],
-        "requested_role": execution_role_name,
+        "requested_role": execution_role_name, "deployer_profile": deployer_profile,
     }
     try:
-        role = session.client("iam").get_role(RoleName=execution_role_name)["Role"]
+        role = role_session.client("iam").get_role(RoleName=execution_role_name)["Role"]
     except ClientError as exc:
         if exc.response["Error"]["Code"] == "NoSuchEntity":
             result["role_status"] = "absent"
@@ -1103,6 +1111,41 @@ def await_cluster_snapshot(*, ctx: Any, snapshot: str) -> dict[str, str]:
         DBClusterIdentifier=cluster, DBClusterSnapshotIdentifier=snapshot,
     )
     return {"stack": ctx.env.stack_name, "cluster": cluster, "snapshot": snapshot, "status": "available"}
+
+
+def migration_backlog(*, ctx: Any) -> dict[str, Any]:
+    """Report unresolved delivery states without exposing keys, message bodies or recognition data."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    stack = session.client("cloudformation").describe_stacks(StackName=ctx.env.stack_name)["Stacks"][0]
+    outputs = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}
+    # The deployed pre-cutover stack owns transport credentials. Only inspect
+    # Marvain's operational projections here, never the TapDB inbox.
+    query = session.client("rds-data").execute_statement(
+        resourceArn=outputs["DbClusterArn"], secretArn=outputs["DbSecretArn"], database=outputs["DbName"],
+        sql="""SELECT s.status AS projection, o.status AS delivery, count(*) AS messages
+               FROM public.semantic_sync_status s
+               LEFT JOIN public.semantic_outbox o USING (semantic_sync_id)
+               GROUP BY s.status, o.status ORDER BY s.status, o.status""",
+        formatRecordsAs="JSON",
+    )
+    sqs = session.client("sqs")
+    queues = {}
+    attributes = {
+        "available": "ApproximateNumberOfMessages", "in_flight": "ApproximateNumberOfMessagesNotVisible",
+        "delayed": "ApproximateNumberOfMessagesDelayed",
+    }
+    for page in session.client("cloudformation").get_paginator("list_stack_resources").paginate(
+        StackName=stack["StackId"]
+    ):
+        for row in page["StackResourceSummaries"]:
+            if row["ResourceType"] == "AWS::SQS::Queue":
+                counts = sqs.get_queue_attributes(
+                    QueueUrl=row["PhysicalResourceId"], AttributeNames=list(attributes.values()),
+                )["Attributes"]
+                queues[row["LogicalResourceId"]] = {k: int(counts[v]) for k, v in attributes.items()}
+    return {"stack": stack["StackId"], "semantic_delivery": json.loads(query["formattedRecords"]),
+            "approximate_queue_counts": queues}
 
 
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:

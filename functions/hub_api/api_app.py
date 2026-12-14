@@ -112,7 +112,7 @@ from agent_hub.memory_service import MemoryLayer, MemoryPurpose
 from agent_hub.semantic_lifecycle import MarvainSemanticLifecycle
 from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore, GraphLinkWrite, GraphObjectRef, GraphObjectWrite
 from agent_hub.v4_runtime import load_bindings, load_route, resolve_caller, resolve_human, resolve_route
-from agent_hub.semantic_tapdb import TEMPLATE_CODES, mount_tapdb_api
+from agent_hub.semantic_tapdb import TEMPLATE_CODES, source_template_params, mount_tapdb_api
 from agent_hub.session_lifecycle import SessionLifecycleError, SessionLifecycleState, validate_session_transition
 from artifact_repository import RdsArtifactRepository
 from daylily_auth_cognito.errors import AccessDenied, InvalidCredentials, Unavailable
@@ -955,8 +955,8 @@ async def _mint_livekit_token_for_user(
     session_id = prepared["session_id"]
     receipt = _get_db().query("""SELECT status,last_error FROM semantic_sync_status
         WHERE agent_id=:aid::uuid AND source_table='sessions' AND source_id=:sid::uuid
-          AND target_template_code=:template""",
-        {"aid": agent_id, "sid": session_id, "template": TEMPLATE_CODES["scene"]})
+          AND target_template_code IN (:template, :historical_template)""",
+        {"aid": agent_id, "sid": session_id, **source_template_params(TEMPLATE_CODES["scene"])})
     if len(receipt) != 1:
         raise HTTPException(409, "Browser scene receipt is missing")
     if receipt[0]["status"] == "pending":
@@ -1042,8 +1042,8 @@ def get_semantic_source_status(agent_id: str, source_table: str, source_id: str,
     rows = _get_db().query(
         """SELECT status, tapdb_euid FROM semantic_sync_status
            WHERE agent_id = :agent_id::uuid AND source_table = :source_table AND source_id = :source_id::uuid
-             AND target_template_code = :template""",
-        {"agent_id": agent_id, "source_table": source_table, "source_id": source_id, "template": template},
+             AND target_template_code IN (:template, :historical_template)""",
+        {"agent_id": agent_id, "source_table": source_table, "source_id": source_id, **source_template_params(template)},
     )
     if len(rows) != 1:
         raise HTTPException(status_code=404, detail="Semantic source receipt not found")
@@ -1451,8 +1451,8 @@ def _scene_for_session(*, session_id: str, agent_id: str) -> tuple[str, str]:
     rows = _get_db().query(
         """SELECT tapdb_euid, status FROM semantic_sync_status
            WHERE agent_id = :agent_id::uuid AND source_table = 'sessions' AND source_id = :session_id::uuid
-             AND target_template_code = :template""",
-        {"agent_id": agent_id, "session_id": session_id, "template": TEMPLATE_CODES["scene"]},
+             AND target_template_code IN (:template, :historical_template)""",
+        {"agent_id": agent_id, "session_id": session_id, **source_template_params(TEMPLATE_CODES["scene"])},
     )
     if len(rows) != 1 or rows[0].get("status") != "written" or not rows[0].get("tapdb_euid"):
         raise HTTPException(status_code=409, detail="Canonical scene provisioning is not complete")
@@ -4112,9 +4112,9 @@ def recall_scene(scene_euid: str, body: SceneRecallIn,
     require_scope(device, "memories:read")
     rows = _get_db().query(
         """SELECT source_id::text AS session_id, agent_id::text AS agent_id
-           FROM semantic_sync_status WHERE target_template_code = :template
+           FROM semantic_sync_status WHERE target_template_code IN (:template, :historical_template)
              AND tapdb_euid = :scene_euid AND status = 'written'""",
-        {"template": TEMPLATE_CODES["scene"], "scene_euid": scene_euid},
+        {**source_template_params(TEMPLATE_CODES["scene"]), "scene_euid": scene_euid},
     )
     if len(rows) != 1:
         raise HTTPException(status_code=404, detail="Scene not found")
@@ -4133,8 +4133,8 @@ def recall_scene(scene_euid: str, body: SceneRecallIn,
             sources = _get_db().query(
                 """SELECT tapdb_euid FROM semantic_sync_status
                    WHERE agent_id = :agent_id::uuid AND source_table = 'sessions'
-                     AND target_template_code = :template AND status = 'written'""",
-                {"agent_id": agent_id, "template": TEMPLATE_CODES["scene"]},
+                     AND target_template_code IN (:template, :historical_template) AND status = 'written'""",
+                {"agent_id": agent_id, **source_template_params(TEMPLATE_CODES["scene"])},
             )
             records = lifecycle.recall_in_context(
                 scene_semantic_id=scene_euid,

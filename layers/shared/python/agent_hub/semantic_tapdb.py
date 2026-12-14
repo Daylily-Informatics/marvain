@@ -76,6 +76,57 @@ TEMPLATE_CODES: dict[str, str] = {
 }
 
 
+# Immutable coordinates from release 4.0.23. Map only these exact definitions
+# in Marvain's read model. Never infer a template from an issued identifier.
+_HISTORICAL_MVN = {
+    "MVN/actor/animal/1.0/": "marvain/actor/animal/1.0/",
+    "MVN/identity/principal/1.0/": "marvain/identity/principal/1.0/",
+    "MVN/identity/agent_run/1.0/": "marvain/identity/agent_run/1.0/",
+    "MVN/identity/embodiment/1.0/": "marvain/identity/embodiment/1.0/",
+    "MVN/episode/encounter/1.0/": "marvain/episode/encounter/1.0/",
+    "MVN/memory/correction/1.0/": "marvain/memory/correction/1.0/",
+    "MVN/recognition/actor_association/1.0/": "marvain/recognition/actor_association/1.0/",
+    "MVN/work/handoff/1.0/": "marvain/work/handoff/1.0/",
+    "MVN/agent/companion/1.0/": "marvain/agent/companion/1.0/",
+    "MVN/person/human/1.0/": "marvain/person/human/1.0/",
+    "MVN/account/user/1.0/": "marvain/account/user/1.0/",
+    "MVN/location/physical_site/1.0/": "marvain/location/physical_site/1.0/",
+    "MVN/space/physical_room/1.0/": "marvain/space/physical_room/1.0/",
+    "MVN/device/satellite/1.0/": "marvain/device/satellite/1.0/",
+    "MVN/device/capability/1.0/": "marvain/device/capability/1.0/",
+    "MVN/session/conversation/1.0/": "marvain/session/conversation/1.0/",
+    "MVN/event/transcript/1.0/": "marvain/event/transcript/1.0/",
+    "MVN/event/sensor/1.0/": "marvain/event/sensor/1.0/",
+    "MVN/memory/candidate/1.0/": "marvain/memory/candidate/1.0/",
+    "MVN/memory/committed/1.0/": "marvain/memory/committed/1.0/",
+    "MVN/memory/tombstone/1.0/": "marvain/memory/tombstone/1.0/",
+    "MVN/recognition/observation/1.0/": "marvain/recognition/observation/1.0/",
+    "MVN/recognition/identity_hypothesis/1.0/": "marvain/recognition/identity_hypothesis/1.0/",
+    "MVN/presence/assertion/1.0/": "marvain/presence/assertion/1.0/",
+    "MVN/policy/consent_grant/1.0/": "marvain/policy/consent_grant/1.0/",
+    "MVN/artifact/reference/1.0/": "marvain/artifact/reference/1.0/",
+    "MVN/action/proposal/1.0/": "marvain/action/proposal/1.0/",
+    "MVN/action/approval/1.0/": "marvain/action/approval/1.0/",
+    "MVN/action/execution/1.0/": "marvain/action/execution/1.0/",
+    "MVN/action/result/1.0/": "marvain/action/result/1.0/",
+    "MVN/persona/agent_persona/1.0/": "marvain/persona/agent_persona/1.0/",
+    "MVN/scene/situated/1.0/": "marvain/scene/situated/1.0/",
+}
+_HISTORICAL_XRF = "XRF/external_identifier/tapdb_object/1.0/"
+_PRIOR_SOURCE_CODES = {current: original for original, current in _HISTORICAL_MVN.items()}
+
+
+def source_template_params(template: str) -> dict[str, str]:
+    """Read both source cohorts in one scoped query, preserving ambiguity errors."""
+    return {"template": template, "historical_template": _PRIOR_SOURCE_CODES[template]}
+
+
+def require_current_template(template: str) -> str:
+    if template not in TEMPLATE_CODES.values():
+        raise ValueError("New Marvain objects require a current application template")
+    return template
+
+
 @dataclass(frozen=True)
 class SemanticObject:
     """TapDB semantic instance summary returned to Marvain callers."""
@@ -422,7 +473,24 @@ class DaylilyTapdbSemanticStore:
             properties = {}
         template_code = cls._template_code(instance)
         lifecycle = instance.bstatus
-        if (template_code == EXTERNAL_REFERENCE_TEMPLATE and properties.get("namespace") == "marvain"
+        if template_code in _HISTORICAL_MVN or template_code == _HISTORICAL_XRF:
+            if (instance.domain_code, instance.issuer_app_code) != (MARVAIN_TAPDB_DOMAIN_CODE, MARVAIN_TAPDB_OWNER_REPO):
+                raise ValueError("Historical object is outside Marvain's issuer scope")
+            if template_code == _HISTORICAL_XRF:
+                # Old targets carry their own assertion properties. Do not
+                # reinterpret them as a current claim, or resolve copied IDs.
+                if (lineage is None or lineage.is_deleted or lineage.child_instance_uid != instance.uid
+                        or lineage.relationship_type not in {"has_external_reference", "HAS_PROCESSING_EXECUTION"}):
+                    raise ValueError("Historical references require their original active lineage")
+                identifier = properties.get("external_identifier")
+                if not isinstance(identifier, dict) or not all(
+                    isinstance(identifier.get(k), str) and identifier[k].strip() for k in ("system", "target_euid")
+                ):
+                    raise ValueError("Historical reference is missing its persisted issuer or target")
+                template_code = EXTERNAL_REFERENCE_TEMPLATE
+            else:
+                template_code = _HISTORICAL_MVN[template_code]
+        elif (template_code == EXTERNAL_REFERENCE_TEMPLATE and properties.get("namespace") == "marvain"
                 and properties.get("kind") == "external-identifier"):
             # Issuers can be URLs. Preserve the exact issuer and opaque subject
             # without putting a URL into TapDB's lowercase namespace token.
@@ -514,7 +582,7 @@ class DaylilyTapdbSemanticStore:
         with self.connection.session_scope(commit=True) as session:
             instance = self.factory.create_instance(
                 session,
-                template_code=template_code,
+                template_code=require_current_template(template_code),
                 name=name,
                 properties={**properties, "lifecycle_state": lifecycle_state},
                 create_children=False,
@@ -550,7 +618,7 @@ class DaylilyTapdbSemanticStore:
                 references[item.key] = item
                 continue
             instance = self.factory.create_instance(
-                session, template_code=item.template_code, name=item.name,
+                session, template_code=require_current_template(item.template_code), name=item.name,
                 properties={**item.properties, "lifecycle_state": item.lifecycle_state}, create_children=False,
             )
             instance.bstatus = item.lifecycle_state
@@ -656,13 +724,23 @@ class DaylilyTapdbSemanticStore:
     def _inbox_graph_result(self, session: Any, *, receipt_id: str) -> SemanticObject:
         """Resolve the result of a processed command through its exact receipt reference."""
         from daylily_tapdb.external_references import ExternalReferenceService
+        from daylily_tapdb.models.instance import generic_instance
 
-        reference = ExternalReferenceService(session).resolve(
+        current = ExternalReferenceService(session).resolve(
             self._external_target(INBOX_RECEIPT_REFERENCE_SYSTEM, receipt_id)
         )
-        if reference is None:
-            raise RuntimeError("Processed TapDB inbox message is missing its receipt reference")
-        edge = reference.child_of_lineages.filter_by(is_deleted=False, relationship_type="has_external_reference").one()
+        historical = session.query(generic_instance).filter_by(
+            is_deleted=False, domain_code=self.domain_code, issuer_app_code=self.owner_repo_name,
+            category="XRF", type="external_identifier", subtype="tapdb_object", version="1.0",
+        ).filter(generic_instance.json_addl["properties"]["external_identifier"].contains({
+            "system": INBOX_RECEIPT_REFERENCE_SYSTEM, "target_euid": receipt_id,
+        })).one_or_none()
+        candidates = [item for item in (current, historical) if item is not None and not item.is_deleted]
+        if len(candidates) != 1:
+            raise RuntimeError("Processed TapDB message requires exactly one active receipt reference")
+        edge = candidates[0].child_of_lineages.filter_by(
+            is_deleted=False, relationship_type="has_external_reference",
+        ).one()
         return self._semantic_object_from_instance(edge.parent_instance)
 
     @contextmanager
@@ -784,6 +862,7 @@ class DaylilyTapdbSemanticStore:
         """Query TapDB instances using the same SQLAlchemy ORM pattern Bloom uses."""
 
         from daylily_tapdb.models.instance import generic_instance
+        from sqlalchemy import or_, tuple_
 
         filters: dict[str, str] = {}
         if template_code:
@@ -806,12 +885,24 @@ class DaylilyTapdbSemanticStore:
                 generic_instance.is_deleted.is_(False),
                 generic_instance.domain_code == self.domain_code,
             )
+            category_filter = filters.pop("category", None)
+            if category_filter == "marvain":
+                coordinates = tuple_(generic_instance.type, generic_instance.subtype, generic_instance.version)
+                historical = [tuple(code.strip("/").split("/")[1:]) for code in _HISTORICAL_MVN]
+                query = query.filter(or_(
+                    generic_instance.category == category_filter,
+                    (generic_instance.category == "MVN") & coordinates.in_(historical),
+                ))
+            elif category_filter is not None:
+                query = query.filter(generic_instance.category == category_filter)
             for field_name, value in filters.items():
                 query = query.filter(getattr(generic_instance, field_name) == value)
             if name_like:
                 query = query.filter(generic_instance.name.ilike(f"%{name_like}%"))
             if euid_like:
                 query = query.filter(generic_instance.euid.ilike(f"%{euid_like}%"))
+            # Historical XRF assertions are readable only from their original source edge.
+            query = query.filter(generic_instance.category != "XRF")
             rows = query.order_by(generic_instance.created_dt.desc()).limit(max_rows).all()
             return [self._semantic_object_from_instance(row) for row in rows]
 

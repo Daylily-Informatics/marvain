@@ -9,6 +9,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping, Protocol
 
+from agent_hub.semantic_tapdb import require_current_template, source_template_params
+
 MARVAIN_EXTERNAL_REFERENCE_SYSTEM = "marvain-postgres"
 _IDEMPOTENCY_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://marvain.daylily.bio/semantic-outbox/v1")
 _SOURCE_TABLE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -125,7 +127,7 @@ WITH sync_row AS (
     idempotency_key,
     status
   )
-  VALUES(
+  SELECT
     CAST(:agent_id AS uuid),
     :source_system,
     :source_table,
@@ -134,6 +136,11 @@ WITH sync_row AS (
     :target_template_code,
     CAST(:idempotency_key AS uuid),
     'pending'
+  WHERE NOT EXISTS (
+    SELECT 1 FROM semantic_sync_status
+    WHERE agent_id = CAST(:agent_id AS uuid) AND source_system = :source_system
+      AND source_table = :source_table AND source_id = CAST(:source_id AS uuid)
+      AND target_template_code = :historical_template AND target_template_code <> :target_template_code
   )
   ON CONFLICT (agent_id, source_system, source_table, source_id, target_template_code)
   DO UPDATE SET semantic_sync_id = semantic_sync_status.semantic_sync_id
@@ -238,7 +245,7 @@ def enqueue_semantic_record(
         source_table=source_table,
         source_id=source_id,
     )
-    template_code = semantic_record_target(target_template_code)
+    template_code = require_current_template(semantic_record_target(target_template_code))
     name_n = _require_text(name, "name")
     lifecycle_state_n = _require_text(lifecycle_state, "lifecycle_state")
     if not isinstance(properties, Mapping):
@@ -270,6 +277,7 @@ def enqueue_semantic_record(
             "source_id": reference.source_id,
             "source_external_reference": reference.to_payload(),
             "target_template_code": template_code,
+            "historical_template": source_template_params(template_code)["historical_template"],
             "idempotency_key": idempotency_key,
             "payload": payload,
             "payload_sha256": payload_sha256,
@@ -277,7 +285,7 @@ def enqueue_semantic_record(
         transaction_id=transaction_id_n,
     )
     if len(rows) != 1:
-        raise SemanticOutboxError("semantic outbox conflict: persisted source reference has different payload")
+        raise SemanticOutboxError("semantic outbox conflict: source already has a historical receipt or different payload")
     row = rows[0]
     semantic_outbox_id = _normalize_uuid(row.get("semantic_outbox_id"), "semantic_outbox_id")
     semantic_sync_id = _normalize_uuid(row.get("semantic_sync_id"), "semantic_sync_id")
@@ -308,7 +316,7 @@ def enqueue_semantic_graph(
     if not keys or len(keys) != len(set(keys)) or primary_key not in keys:
         raise SemanticOutboxError("graph requires unique object keys and a primary key")
     primary = objects[keys.index(primary_key)]
-    template_code = semantic_record_target(primary.template_code)
+    template_code = require_current_template(semantic_record_target(primary.template_code))
     target = template_code
     key = semantic_idempotency_key(reference, operation="graph", target=target)
     def ref_payload(ref: Any) -> dict[str, Any]:
@@ -332,10 +340,11 @@ def enqueue_semantic_graph(
         "agent_id": reference.agent_id, "source_system": reference.system,
         "source_table": reference.source_table, "source_id": reference.source_id,
         "source_external_reference": reference.to_payload(), "target_template_code": template_code,
+        "historical_template": source_template_params(template_code)["historical_template"],
         "idempotency_key": key, "payload": payload, "payload_sha256": digest,
     }, transaction_id=transaction_id_n)
     if len(rows) != 1:
-        raise SemanticOutboxError("semantic outbox conflict: persisted source reference has different payload")
+        raise SemanticOutboxError("semantic outbox conflict: source already has a historical receipt or different payload")
     row = rows[0]
     return SemanticOutboxRecord(
         semantic_outbox_id=_normalize_uuid(row.get("semantic_outbox_id"), "semantic_outbox_id"),

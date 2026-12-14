@@ -2,7 +2,7 @@
 import json
 from uuid import uuid4
 from agent_hub.semantic_outbox import enqueue_semantic_graph, enqueue_semantic_record, GraphSourceRef
-from agent_hub.semantic_tapdb import TEMPLATE_CODES, GraphObjectWrite, GraphObjectRef, GraphLinkWrite
+from agent_hub.semantic_tapdb import TEMPLATE_CODES, source_template_params, GraphObjectWrite, GraphObjectRef, GraphLinkWrite
 
 
 def update_consents(db, *, agent_id, person_id, user_id, consents):
@@ -18,8 +18,8 @@ def update_consents(db, *, agent_id, person_id, user_id, consents):
             # Earlier browser activation persisted its recording grant without a canonical source record.
             # Materialize that existing grant as part of its first consent edit; never invent a replacement grant.
             canonical = db.query("""SELECT status FROM semantic_sync_status WHERE agent_id=:agent::uuid
-                AND source_table='consent_grants' AND source_id=:id::uuid AND target_template_code=:template""",
-                {"agent":agent_id,"id":grant["id"],"template":TEMPLATE_CODES["consent_grant"]},transaction_id=tx)
+                AND source_table='consent_grants' AND source_id=:id::uuid AND target_template_code IN (:template, :historical_template)""",
+                {"agent":agent_id,"id":grant["id"],**source_template_params(TEMPLATE_CODES["consent_grant"])},transaction_id=tx)
             if not canonical:
                 enqueue_semantic_graph(db,transaction_id=tx,agent_id=agent_id,source_table="consent_grants",source_id=grant["id"],primary_key="grant",
                     objects=(GraphObjectWrite("grant",TEMPLATE_CODES["consent_grant"],f"consent:{grant['id']}",

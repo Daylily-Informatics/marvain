@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agent_hub.semantic_outbox import GraphSourceRef, enqueue_semantic_graph, enqueue_semantic_record
 from agent_hub.semantic_tapdb import (
-    DaylilyTapdbSemanticStore, EXTERNAL_REFERENCE_TEMPLATE, TEMPLATE_CODES,
+    DaylilyTapdbSemanticStore, EXTERNAL_REFERENCE_TEMPLATE, TEMPLATE_CODES, source_template_params,
     GraphLinkWrite, GraphObjectRef, GraphObjectWrite,
 )
 from agent_hub.semantic_lifecycle import MarvainSemanticLifecycle
@@ -123,8 +123,8 @@ def build_browser_activation_router(*, get_db: Callable, require_admin: Callable
                 ("devices", browser, "device", body.space_name + " browser", {"capabilities": {"kind": "authenticated_browser"}}),
             ):
                 prior = db.query("""SELECT status FROM semantic_sync_status WHERE agent_id=:aid::uuid
-                    AND source_table=:table AND source_id=:source::uuid AND target_template_code=:template""",
-                    {"aid": aid, "table": table, "source": source, "template": TEMPLATE_CODES[template]}, transaction_id=tx)
+                    AND source_table=:table AND source_id=:source::uuid AND target_template_code IN (:template, :historical_template)""",
+                    {"aid": aid, "table": table, "source": source, **source_template_params(TEMPLATE_CODES[template])}, transaction_id=tx)
                 if not prior:
                     enqueue_semantic_record(db, transaction_id=tx, agent_id=aid, source_table=table,
                         source_id=source, target_template_code=TEMPLATE_CODES[template], name=name,
@@ -175,7 +175,7 @@ def build_browser_activation_router(*, get_db: Callable, require_admin: Callable
         for table, source, template in references:
             result = db.query("""SELECT status,tapdb_euid,last_error FROM semantic_sync_status
                 WHERE agent_id=:aid::uuid AND source_table=:table AND source_id=:source::uuid
-                  AND target_template_code=:template""", {"aid": aid, "table": table, "source": source, "template": TEMPLATE_CODES[template]})
+                  AND target_template_code IN (:template, :historical_template)""", {"aid": aid, "table": table, "source": source, **source_template_params(TEMPLATE_CODES[template])})
             if len(result) != 1:
                 raise HTTPException(409, "Activation source receipt missing")
             r = result[0]
