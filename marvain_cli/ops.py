@@ -76,14 +76,12 @@ def _fmt_cmd(cmd: list[str]) -> str:
     return " ".join(shlex.quote(c) for c in cmd)
 
 
-def _fmt_cmd_redacted(cmd: list[str]) -> str:
-    """
-    Format a command for logging, redacting known sensitive arguments.
-
-    Currently redacts values passed to flags like ``--secret-arn``.
-    """
-    # Work on a shallow copy so we don't mutate the original command.
+def _redacted_args(cmd: list[str]) -> list[str]:
+    """Keep private SAM settings out of command previews and failure messages."""
     redacted_cmd = list(cmd)
+    if cmd[:2] == ["sam", "deploy"] and "--parameter-overrides" in cmd:
+        # sam_deploy appends the complete override list as its final argument group.
+        redacted_cmd[cmd.index("--parameter-overrides") + 1:] = ["***REDACTED***"]
     # Flags whose following argument should be treated as sensitive.
     sensitive_flags = {"--secret-arn"}
     i = 0
@@ -94,7 +92,11 @@ def _fmt_cmd_redacted(cmd: list[str]) -> str:
             i += 2
         else:
             i += 1
-    return _fmt_cmd(redacted_cmd)
+    return redacted_cmd
+
+
+def _fmt_cmd_redacted(cmd: list[str]) -> str:
+    return _fmt_cmd(_redacted_args(cmd))
 
 
 def load_ctx(
@@ -153,7 +155,7 @@ def run_cmd(
         merged.update(env)
     p = subprocess.run(cmd, env=merged, cwd=cwd)
     if check and p.returncode != 0:
-        raise subprocess.CalledProcessError(p.returncode, cmd)
+        raise subprocess.CalledProcessError(p.returncode, _redacted_args(cmd))
     return p.returncode
 
 

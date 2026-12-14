@@ -65,6 +65,17 @@ Use the database owner's native TapDB 16 operator environment and the
 historical registries for adoption. Require PostgreSQL 18.6 tools and
 the supported Aurora writer patch. Manage the engine outside SAM.
 
+Follow the [in-place migration guide](https://github.com/Daylily-Informatics/daylily-tapdb/blob/39704d4/docs/marvain-migration-to-16.md)
+for the exact operator commands. This installation uses a shared, explicitly
+owned public schema. Run the [TapDB migration operator](https://github.com/Daylily-Informatics/daylily-tapdb/tree/d21a33d)
+in its own environment. Its hosted identity support and Aurora migration
+fixes are separate from the application's pinned 16.0.0 package. Preserve
+the original registry for inventory. Supply the current registry for new
+template claims. After migration, use native `tapdb db data seed` with
+`--skip-existing` and `tapdb db runtime-principal bind` with its reviewed
+plan. Both commands must receive `--hosted-config-identity /tmp/marvain-tapdb.json`.
+The operator's local configuration path must never become the hosted identity.
+
 1. Run `marvain deployment migration-inputs --deployer-profile "$DEPLOYER_PROFILE" --execution-role-name "$CFN_ROLE_NAME" --target-version 18.6`
    with the database operator selected through the root CLI option `--profile`.
    The operator reads Aurora and the stack. Only the personal
@@ -102,9 +113,15 @@ the supported Aurora writer patch. Manage the engine outside SAM.
    a new private config with the selected personal profile. Keep the release
    bundle and parameter file together. The administrator manages the
    stack-specific Lambda permissions boundary and execution role.
+   Both the deployer and CloudFormation execution role need
+   `cloudformation:CreateChangeSet` on the regional SAM transform
+   `arn:aws:cloudformation:us-east-2:aws:transform/Serverless-2016-10-31`.
+   A transform denial before stack execution requires correcting the policy
+   on the denied principal. Reuse the staged release after the correction.
+   Leave the migrated database and paused traffic in place.
 6. After database adoption and runtime binding, select the authorized
    deployer profile explicitly. Deploy both services using the same release
-   with `marvain deploy --prebuilt-template "$SAM_TEMPLATE" --execution-role-arn "$ROLE_ARN"`.
+   with `marvain deploy --no-guided --prebuilt-template "$SAM_TEMPLATE" --execution-role-arn "$ROLE_ARN"`.
    Use the CloudFormation disposition for deployment and the LiveKit room
    dispatch for routing. Keep the writer paused if the data cutover stops.
 
@@ -154,6 +171,13 @@ For an approved in-place major change, after the final recovery capture, use
 Adding `--apply` submits the change immediately. Record the RDS request ID.
 Use RDS lifecycle events to follow the change. An accepted request does not
 establish the writer patch required by `tapdb aurora version`.
+Use `deployment await-upgrade` for the outcome. If RDS returns to the old
+version, use `deployment upgrade-events` and `deployment upgrade-diagnostics`
+to identify the cause before retrying. For a diagnosed memory shortfall,
+record the existing Serverless v2 range with `deployment aurora-capacity`
+and use the approved temporary range for the upgrade only. Restore the
+recorded range after the engine operation. The migration guide includes
+the capacity commands and the evidence for the Ohio instance.
 
 ## Implementation Status
 

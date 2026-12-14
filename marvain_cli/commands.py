@@ -463,60 +463,6 @@ def deployment_resource_ids() -> None:
         raise ClickException(str(exc)) from exc
 
 
-def deployment_bind_hosted_runtime(
-    operator_config: str = Option(..., "--operator-config"),
-    receipt: str = Option(..., "--receipt", help="Absolute TapDB binding plan path"),
-    cluster: str = Option(..., "--cluster"),
-    apply: bool = Option(False, "--apply", help="Apply the reviewed plan while the runtime is offline."),
-) -> CommandPlan:
-    """Bind the dedicated login to the exact Linux runtime identity using a separate operator connection."""
-    from agent_hub.semantic_tapdb import bind_hosted_runtime
-    from marvain_cli.deployment import _require_operator
-
-    ctx = _load()
-
-    def execute() -> None:
-        try:
-            _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
-            if not cluster.startswith(ctx.env.stack_name + "-auroracluster-"):
-                raise ConfigError("Select the Aurora cluster for this Marvain stack")
-            _json(bind_hosted_runtime(
-                config_path=Path(operator_config), receipt=Path(receipt), cluster=cluster,
-                profile=ctx.env.aws_profile, region=ctx.env.aws_region, apply=apply,
-            ))
-        except (ConfigError, OSError, ValueError, RuntimeError) as exc:
-            raise ClickException(str(exc)) from exc
-
-    return Plan(execute, {"stack": ctx.env.stack_name, "cluster": cluster, "apply": apply, "receipt": receipt})
-
-
-def deployment_seed_preserved_templates(
-    operator_config: str = Option(..., "--operator-config"),
-    attribution: str = Option(..., "--attribution"),
-    cluster: str = Option(..., "--cluster"),
-    apply: bool = Option(False, "--apply", help="Apply after the old writers are quiesced, before activation."),
-) -> CommandPlan:
-    """Load core and current app templates without changing existing definitions or runtime grants."""
-    from agent_hub.semantic_tapdb import seed_preserved_templates
-    from marvain_cli.deployment import _require_operator
-
-    ctx = _load()
-
-    def execute() -> None:
-        try:
-            _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
-            if not cluster.startswith(ctx.env.stack_name + "-auroracluster-"):
-                raise ConfigError("Select the Aurora cluster for this Marvain stack")
-            _json(seed_preserved_templates(
-                config_path=Path(operator_config), attribution_path=Path(attribution), cluster=cluster,
-                profile=ctx.env.aws_profile, region=ctx.env.aws_region, apply=apply,
-            ))
-        except (ConfigError, OSError, ValueError, RuntimeError) as exc:
-            raise ClickException(str(exc)) from exc
-
-    return Plan(execute, {"stack": ctx.env.stack_name, "cluster": cluster, "apply": apply})
-
-
 def deployment_adopt_writer_results(
     operator_config: str = Option(..., "--operator-config"),
     attribution: str = Option(..., "--attribution"),
@@ -1674,10 +1620,6 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
             ("inventory-failures", deployment_inventory_failures, required_policy(supports_json=True)),
-            ("bind-hosted-runtime", deployment_bind_hosted_runtime,
-             required_policy(mutates_state=True, supports_json=True, long_running=True), apply_plan),
-            ("seed-preserved-templates", deployment_seed_preserved_templates,
-             required_policy(mutates_state=True, supports_json=True, long_running=True), apply_plan),
             ("adopt-writer-results", deployment_adopt_writer_results,
              required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("grant-operational-access", deployment_grant_operational_access,
