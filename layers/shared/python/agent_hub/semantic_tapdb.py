@@ -245,7 +245,7 @@ def write_hosted_tapdb_runtime_config(
             "iam_auth": "false",
             "secret_arn": values["TAPDB_DB_SECRET_ARN"],
             "cluster_identifier": values["TAPDB_CLUSTER_IDENTIFIER"],
-            "ssl": "true",
+            "ssl": "verify-full",
             "sslrootcert": values["TAPDB_SSLROOTCERT"],
             "domain_code": values["MERIDIAN_DOMAIN_CODE"],
         },
@@ -644,13 +644,16 @@ class DaylilyTapdbSemanticStore:
             def operational_session_status(self, *, session_id: str, agent_id: str, space_id: str) -> str | None:
                 from sqlalchemy import text
 
-                # The Marvain-owned runtime row is authoritative for live session state.
-                return session.execute(text("""
-                    SELECT status FROM sessions
-                    WHERE session_id = CAST(:session_id AS uuid)
-                      AND agent_id = CAST(:agent_id AS uuid)
-                      AND space_id = CAST(:space_id AS uuid)
-                """), {"session_id": session_id, "agent_id": agent_id, "space_id": space_id}).scalar_one_or_none()
+                from agent_hub.operational_db import operational_session
+
+                with operational_session() as operational:
+                    # The Marvain-owned runtime row is authoritative for live session state.
+                    return operational.execute(text("""
+                        SELECT status FROM sessions
+                        WHERE session_id = CAST(:session_id AS uuid)
+                          AND agent_id = CAST(:agent_id AS uuid)
+                          AND space_id = CAST(:space_id AS uuid)
+                    """), {"session_id": session_id, "agent_id": agent_id, "space_id": space_id}).scalar_one_or_none()
 
         return View()
 

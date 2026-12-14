@@ -32,6 +32,10 @@ Parameters:
     Type: String
     Default: ''
     Description: Dedicated runtime role bound to the Dot agent tenant when enabled.
+  OperationalDbSecretArn:
+    Type: String
+    Default: ''
+    Description: Separate Dot login for Marvain-owned transport tables when enabled.
   TapdbRuntimeSecretArn:
     Type: String
     Default: ''
@@ -68,6 +72,8 @@ Rules:
         AssertDescription: Enabled runtime requires the dedicated Dot TapDB username.
       - Assert: !Not [!Equals [!Ref TapdbRuntimeSecretArn, '']]
         AssertDescription: Enabled runtime requires the dedicated Dot TapDB secret ARN.
+      - Assert: !Not [!Equals [!Ref OperationalDbSecretArn, '']]
+        AssertDescription: Enabled runtime requires the dedicated Dot transport secret ARN.
 
 Conditions:
   RuntimeEnabled: !Equals [!Ref DotRuntimeMode, enabled]
@@ -231,6 +237,7 @@ Resources:
                 Action: secretsmanager:GetSecretValue
                 Resource:
                   - !Ref TapdbRuntimeSecretArn
+                  - !Ref OperationalDbSecretArn
                   - !Ref DotBindingSecretArn
                   - !If [HasEventsSecret, !Ref DotEventsSecretArn, !Ref AWS::NoValue]
 
@@ -274,6 +281,8 @@ Resources:
               Value: !Sub '${AuroraPort}'
             - Name: TAPDB_DB_NAME
               Value: !Ref AuroraDatabaseName
+            - Name: DB_SECRET_ARN
+              Value: !Ref OperationalDbSecretArn
             - Name: TAPDB_DB_SECRET_ARN
               Value: !Ref TapdbRuntimeSecretArn
             - Name: TAPDB_DB_USERNAME

@@ -153,6 +153,7 @@ Conditions:
 
 Globals:
   Function:
+    PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AWS::StackName}-lambda-boundary
     Timeout: 30
     MemorySize: 512
     Tracing: Active
@@ -1352,6 +1353,7 @@ Resources:
           TAPDB_DB_HOST: !GetAtt AuroraCluster.Endpoint.Address
           TAPDB_DB_PORT: !GetAtt AuroraCluster.Endpoint.Port
           TAPDB_DB_SECRET_ARN: !Ref TapdbRuntimeSecretArn
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           TAPDB_DB_NAME: !Ref DbName
           TAPDB_SSLROOTCERT: /opt/python/agent_hub/certs/rds-ca-bundle.pem
           TAPDB_DB_USERNAME: !Ref TapdbRuntimeUsername
@@ -1374,6 +1376,7 @@ Resources:
                 - secretsmanager:GetSecretValue
               Resource:
                 - !Ref TapdbRuntimeSecretArn
+                - !Ref OperationalDbSecretArn
             - !If
               - DotEventsEnabled
               - Effect: Allow

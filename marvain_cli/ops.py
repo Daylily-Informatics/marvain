@@ -322,7 +322,7 @@ def _tapdb_runtime_config() -> Path:
     selected = os.environ.get("MARVAIN_TAPDB_CONFIG_PATH", "").strip()
     if not selected or not Path(selected).is_absolute() or not Path(selected).is_file():
         raise ConfigError(
-            "Set MARVAIN_TAPDB_CONFIG_PATH to an absolute TapDB 15 config file bound to the local runtime principal."
+            "Set MARVAIN_TAPDB_CONFIG_PATH to an absolute TapDB 16 config file bound to the local runtime principal."
         )
     return Path(selected).resolve()
 

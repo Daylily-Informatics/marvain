@@ -2,7 +2,7 @@ boto3
 cli-core-yo==3.0.3
 cryptography
 daylily-auth-cognito[web,cli]==4.0.0
-daylily-tapdb==15.0.2
+daylily-tapdb==16.0.0
 mcp==2.3.0
 python-jose[cryptography]
 pyyaml

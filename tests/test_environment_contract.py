@@ -86,7 +86,7 @@ def test_pyproject_owns_python_dependencies_and_console_script() -> None:
     assert "cli-core-yo==3.0.3" in dependencies
     assert pyproject["project"]["requires-python"] == ">=3.12"
     assert "daylily-auth-cognito[web,cli]==4.0.0" in dependencies
-    assert "daylily-tapdb[gui]==15.0.2" in dependencies
+    assert "daylily-tapdb[gui]==16.0.0" in dependencies
     assert pyproject["tool"]["marvain"]["python"] == "3.12"
     assert pyproject["project"]["scripts"]["marvain"] == "marvain_cli.__main__:main"
     assert pyproject["tool"]["marvain"]["conda_file"] == "environment.yaml"
@@ -334,8 +334,8 @@ def test_lambda_requirements_use_current_runtime_pins() -> None:
 
     for requirements in (hub_api_requirements, ws_message_requirements, tapdb_writer_requirements):
         assert "daylily-auth-cognito[web,cli]==4.0.0" in requirements.splitlines()
-    assert "daylily-tapdb[gui]==15.0.2" in hub_api_requirements.splitlines()
-    assert "daylily-tapdb==15.0.2" in tapdb_writer_requirements.splitlines()
+    assert "daylily-tapdb[gui]==16.0.0" in hub_api_requirements.splitlines()
+    assert "daylily-tapdb==16.0.0" in tapdb_writer_requirements.splitlines()
 
 
 def test_active_files_do_not_reference_obsolete_activation_or_bin_wrapper() -> None:

@@ -14,7 +14,7 @@ dependencies = [
   "cli-core-yo==3.0.3",
   "cryptography",
   "daylily-auth-cognito[web,cli]==4.0.0",
-  "daylily-tapdb[gui]==15.0.2",
+  "daylily-tapdb[gui]==16.0.0",
   "fastapi",
   "httpx",
   "insightface",

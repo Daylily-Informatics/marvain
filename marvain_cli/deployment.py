@@ -184,6 +184,44 @@ def inspect_target(*, profile: str, region: str, stack_name: str | None) -> dict
     return result
 
 
+def prepare_release_config(
+    ctx: Any, *, destination: str, version: str, worker_image: str, recognition_image: str,
+    operational_secret: str, tapdb_secret: str, tapdb_user: str, dry_run: bool,
+) -> dict[str, str]:
+    """Stage one explicit environment without copying login state, devices or old outputs."""
+    import os
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    path = Path(destination)
+    if not path.is_absolute() or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ConfigError("Provide an absolute destination and a numeric release tag")
+    if operational_secret == tapdb_secret or tapdb_user in {"agenthub", "marvain_operational"}:
+        raise ConfigError("Select distinct operational and TapDB runtime identities")
+    for arn in (operational_secret, tapdb_secret):
+        if not re.fullmatch(r"arn:aws:secretsmanager:us-east-2:108782052779:secret:[^:]+", arn):
+            raise ConfigError("Select the Ohio runtime secret ARNs")
+    for image in (worker_image, recognition_image):
+        if not re.fullmatch(r"108782052779\.dkr\.ecr\.us-east-2\.amazonaws\.com/[a-z0-9._/-]+@sha256:[0-9a-f]{64}", image):
+            raise ConfigError("Select the published Ohio ECR image digest URIs")
+    sam = ctx.env.raw["sam"]
+    parameters = {
+        **sam["parameter_overrides"], "OperationalDbSecretArn": operational_secret,
+        "TapdbRuntimeSecretArn": tapdb_secret, "TapdbRuntimeUsername": tapdb_user,
+        "AgentWorkerImageUri": worker_image, "RecognitionImageUri": recognition_image,
+        "AgentWorkerVersion": version,
+    }
+    env = {
+        "aws_profile": ctx.env.aws_profile, "aws_region": ctx.env.aws_region, "stack_name": ctx.env.stack_name,
+        "sam": {**sam, "parameter_overrides": parameters},
+    }
+    if not dry_run:
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+        os.close(fd)
+        save_config_dict(path, {"default_env": ctx.env.env, "envs": {ctx.env.env: env}})
+    return {"config": str(path), "version": version, "stack": ctx.env.stack_name,
+            "status": "planned" if dry_run else "staged"}
+
+
 def set_parameter(ctx: Any, *, name: str, value: str, dry_run: bool) -> None:
     """Set exactly one declared SAM parameter without printing its value."""
     sam = ctx.env.raw.get("sam")
@@ -723,7 +761,7 @@ def initialize_canonical(*, profile: str, region: str, host: str, port: int, dat
             "database": database, "schema_name": "public", "user": runtime_username, "region": region,
             "aws_profile": profile, "iam_auth": "false", "secret_arn": runtime_secret_arn,
             "operator": {"user": username, "iam_auth": False, "secret_arn": secret_arn},
-            "cluster_identifier": cluster_identifier, "ssl": "true", "domain_code": "V",
+            "cluster_identifier": cluster_identifier, "ssl": "verify-full", "domain_code": "V",
             "sslrootcert": str(semantic_tapdb.MARVAIN_TAPDB_CA_BUNDLE),
             "allow_global_claims": True, "additional_tenant_ids": additional_tenants,
         },
@@ -867,6 +905,185 @@ def scale_hosted_worker(*, ctx: Any, count: int) -> dict[str, Any]:
     if service["runningCount"] != service["desiredCount"] or len(service["deployments"]) != 1:
         ecs.get_waiter("services_stable").wait(cluster=cluster, services=[service_name])
     return {"service": service["serviceName"], "desired": service["desiredCount"], "status": "stable"}
+
+
+def deployment_resources(*, ctx: Any) -> dict[str, Any]:
+    """Return exact stack resource identities for the administrator's deployment policy."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    cfn = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("cloudformation")
+    resources = {}
+    for page in cfn.get_paginator("list_stack_resources").paginate(StackName=ctx.env.stack_name):
+        for row in page["StackResourceSummaries"]:
+            if row["ResourceType"] in {
+                "AWS::IAM::Role", "AWS::Lambda::Function", "AWS::ApiGateway::RestApi",
+                "AWS::ApiGatewayV2::Api", "AWS::S3::Bucket", "AWS::Cognito::UserPool", "AWS::DynamoDB::Table",
+                "AWS::Lambda::EventSourceMapping", "AWS::ECS::Service", "AWS::Events::Rule",
+            }:
+                resources[row["LogicalResourceId"]] = row["PhysicalResourceId"]
+    return {"stack": ctx.env.stack_name, "resources": resources}
+
+
+def grant_operational_access(*, ctx: Any) -> dict[str, str]:
+    """Grant the Marvain app login only its existing operational tables."""
+    from marvain_cli.ops import _db_outputs
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    cluster, owner_secret, database = _db_outputs(ctx, dry_run=False, owner=True)
+    client = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds-data")
+    # Static privileges are deliberate. Future TapDB tables share this schema.
+    client.execute_statement(
+        resourceArn=cluster, secretArn=owner_secret, database=database,
+        sql="""DO $marvain$
+        BEGIN
+            IF current_user <> 'agenthub' OR current_user <> session_user THEN
+                RAISE EXCEPTION 'Use the authenticated Marvain database owner';
+            END IF;
+            GRANT USAGE ON SCHEMA public TO marvain_operational;
+            GRANT SELECT ON public.locations, public.memory_opinions TO marvain_operational;
+            GRANT SELECT, INSERT, UPDATE ON
+                public.agents, public.recognition_workers, public.users,
+                public.action_auto_approve_policies, public.agent_constitutions, public.agent_lifecycle_requests,
+                public.agent_memberships, public.agent_tokens, public.audit_state,
+                public.people, public.personas, public.semantic_sync_status,
+                public.agent_constitution_revisions, public.consent_grants, public.person_accounts,
+                public.semantic_outbox, public.spaces, public.devices,
+                public.integration_accounts, public.semantic_outbox_dispatch_attempts, public.semantic_outbox_reconciliations,
+                public.sessions, public.actions, public.events,
+                public.integration_sync_state, public.presence, public.action_policy_decisions,
+                public.artifact_references, public.integration_messages, public.memory_candidates,
+                public.recognition_worker_heartbeats, public.agent_backup_manifests, public.memories,
+                public.recognition_observations, public.memory_annotations, public.memory_tombstones,
+                public.recognition_hypotheses, public.recognition_decisions, public.biometric_projections,
+                public.presence_assertions, public.recognition_no_matches, public.faceprints,
+                public.voiceprints, public.identity_checks, public.biometric_projection_revocations,
+                public.recognition_consent_changes
+            TO marvain_operational;
+        END $marvain$""",
+    )
+    return {"stack": ctx.env.stack_name, "role": "marvain_operational", "status": "operational_grants_applied"}
+
+
+def align_public_owner(*, ctx: Any) -> dict[str, str]:
+    """Name the current database owner explicitly on Marvain's shared schema."""
+    from marvain_cli.ops import _db_outputs
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    cluster, owner_secret, database = _db_outputs(ctx, dry_run=False, owner=True)
+    client = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds-data")
+    # PostgreSQL 15+ creates public under pg_database_owner, whose single implicit
+    # member owns this database. TapDB operator operations require that member's OID.
+    # Never take a schema from a different owner, or change table owners or RLS.
+    client.execute_statement(
+        resourceArn=cluster, secretArn=owner_secret, database=database,
+        sql="""DO $marvain$
+        DECLARE owner_name name;
+        BEGIN
+            IF session_user <> current_user OR current_user <> 'agenthub' OR NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_database
+                WHERE datname = current_database() AND datdba = current_user::regrole
+            ) THEN
+                RAISE EXCEPTION 'Use the authenticated Marvain database owner';
+            END IF;
+            SELECT pg_catalog.pg_get_userbyid(nspowner) INTO STRICT owner_name
+            FROM pg_catalog.pg_namespace WHERE nspname = 'public';
+            IF owner_name = 'pg_database_owner' THEN
+                ALTER SCHEMA public OWNER TO CURRENT_USER;
+            ELSIF owner_name <> current_user THEN
+                RAISE EXCEPTION 'The public schema already has a different explicit owner';
+            END IF;
+        END $marvain$""",
+    )
+    return {"database": database, "cluster": cluster, "schema": "public", "owner": "agenthub"}
+
+
+def inventory_failures(*, ctx: Any, since_minutes: int) -> dict[str, Any]:
+    """Find TapDB's fixed operator refusal in recent writer logs without returning log lines."""
+    from datetime import datetime, timedelta, timezone
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    cfn = session.client("cloudformation")
+    writer = cfn.describe_stack_resource(
+        StackName=ctx.env.stack_name, LogicalResourceId="AuroraInstance",
+    )["StackResourceDetail"]["PhysicalResourceId"]
+    client = session.client("rds")
+    since = datetime.now(timezone.utc) - timedelta(minutes=since_minutes)
+    signature = "TapDB operator requires an exact authenticated owner with complete FORCE-RLS policies"
+    reports = []
+    for page in client.get_paginator("describe_db_log_files").paginate(
+        DBInstanceIdentifier=writer, FileLastWritten=int(since.timestamp() * 1000),
+        FilenameContains="postgresql.log",
+    ):
+        for item in page["DescribeDBLogFiles"]:
+            filename = item["LogFileName"]
+            log = client.download_db_log_file_portion(
+                DBInstanceIdentifier=writer, LogFileName=filename, NumberOfLines=1000,
+            )
+            for line in log["LogFileData"].splitlines():
+                if "ERROR:" in line and signature in line:
+                    reports.append({"log": filename, "error": "TapDB operator authority assertion failed"})
+    return {"instance": writer, "operator_refusals": reports}
+
+
+def create_database_secret(*, ctx: Any, purpose: str, username: str) -> dict[str, str]:
+    """Create one application credential, without overwriting an existing version or exposing its value."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    if purpose not in {"operational", "tapdb"}:
+        raise ConfigError("Select operational or tapdb")
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", username) or username.startswith(("pg_", "rds_")):
+        raise ConfigError("Select a non-reserved PostgreSQL role name")
+    if username == "agenthub":
+        raise ConfigError("The Aurora owner cannot be a runtime user")
+    client = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("secretsmanager")
+    password = client.get_random_password(PasswordLength=40, ExcludePunctuation=True)["RandomPassword"]
+    result = client.create_secret(
+        Name=f"{ctx.env.stack_name}/{purpose}-runtime",
+        Description=f"{ctx.env.stack_name} PostgreSQL {purpose} login",
+        SecretString=json.dumps({"username": username, "password": password}),
+        Tags=[{"Key": "project", "Value": "marvain"}],
+    )
+    return {"secret_arn": result["ARN"], "username": username, "purpose": purpose, "status": "secret_created"}
+
+
+def migration_inputs(*, ctx: Any, execution_role_name: str, target_version: str) -> dict[str, Any]:
+    """Report the owning RDS upgrade paths and the explicitly selected deployment identity."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    stack = session.client("cloudformation").describe_stacks(StackName=ctx.env.stack_name)["Stacks"][0]
+    outputs = {row["OutputKey"]: row["OutputValue"] for row in stack["Outputs"]}
+    cluster_id = outputs["DbClusterArn"].split(":cluster:")[-1]
+    rds = session.client("rds")
+    source = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0]
+    engine = source["Engine"]
+    current = source["EngineVersion"]
+    versions = rds.describe_db_engine_versions(Engine=engine, EngineVersion=current, IncludeAll=True)
+    if len(versions["DBEngineVersions"]) != 1:
+        raise ConfigError(f"No unique RDS engine record for {engine} {current}")
+    upgrades = versions["DBEngineVersions"][0]["ValidUpgradeTarget"]
+    available = rds.describe_db_engine_versions(Engine=engine, EngineVersion=target_version)
+    result = {
+        "stack": stack["StackName"], "current_execution_role": stack.get("RoleARN"),
+        "cluster": cluster_id, "database": outputs["DbName"], "engine": engine,
+        "source_version": current, "source_parameter_group": source["DBClusterParameterGroup"],
+        "valid_upgrade_versions": [row["EngineVersion"] for row in upgrades],
+        "target_version": target_version,
+        "target_offered": bool(available["DBEngineVersions"]),
+        "runtime_secrets": [item["Name"] for page in session.client("secretsmanager").get_paginator(
+            "list_secrets").paginate(Filters=[{"Key": "name", "Values": [stack["StackName"] + "/"]}])
+            for item in page["SecretList"] if item["Name"].startswith(stack["StackName"] + "/")],
+        "requested_role": execution_role_name,
+    }
+    try:
+        role = session.client("iam").get_role(RoleName=execution_role_name)["Role"]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "NoSuchEntity":
+            result["role_status"] = "absent"
+        else:
+            result["iam_error"] = exc.response["Error"]
+    else:
+        result["role_arn"] = role["Arn"]
+        result["role_trust"] = role["AssumeRolePolicyDocument"]
+    return result
 
 
 def database_power(*, ctx: Any, action: str) -> dict[str, str]:

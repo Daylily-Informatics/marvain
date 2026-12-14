@@ -18,7 +18,7 @@ Realtime media plane:
 
 - Designed to pair with **LiveKit** (Cloud first or self-host later). The Hub provides the sideband control channel and persistent state.
 
-## Marvain 4.1 deployment
+## Marvain 4.2 deployment
 
 The CLI uses `cli-core-yo==3.0.3`. The Hub uses FastAPI, Jinja2 and
 `daylily-auth-cognito[web,cli]==4.0.0` with Marvain's own Cognito pool,
@@ -40,9 +40,9 @@ reports job status and worker IDs without message or media content.
 
 ### Database identities
 
-Marvain uses `daylily-tapdb==15.0.2` with the `gui` extra for the Hub.
+Marvain uses `daylily-tapdb==16.0.0` with the `gui` extra for the Hub.
 Keep the existing Aurora cluster and pool when upgrading. Review
-[TapDB 15 adoption](https://github.com/Daylily-Informatics/daylily-tapdb/blob/15.0.2/docs/upgrading-to-15.md)
+[TapDB 16 migration](https://github.com/Daylily-Informatics/daylily-tapdb/blob/16.0.0/docs/tapdb-16-release-notes.md)
 with the database owner first. Resolve outstanding writes using the old
 template coordinates and preserve the original history when establishing
 the new `marvain` categories, `MVN` issuance and typed external identifiers.
@@ -50,23 +50,49 @@ Fresh schema initialization is for empty databases only.
 
 | Stack input or output | Purpose |
 | --- | --- |
-| `MarvainAuroraSecretArn` output | Owner operations on the builder. No Lambda receives the owner credential. |
-| `OperationalDbSecretArn` input | RDS Data API credential for Marvain-owned operational tables. The `DbSecretArn` output exposes this reference. |
-| `TapdbRuntimeSecretArn` and `TapdbRuntimeUsername` inputs | Separate constrained TapDB principal bound to `/tmp/marvain-tapdb.json` for Hub and writer. Grant SELECT on `sessions` and SELECT and UPDATE on `semantic_sync_status`. |
+| `MarvainAuroraSecretArn` output | Database operator only. No Lambda receives the owner credential. |
+| `OperationalDbSecretArn` input | Data API and TLS connection credential for Marvain-owned operational tables. The `DbSecretArn` output exposes this reference. |
+| `TapdbRuntimeSecretArn` and `TapdbRuntimeUsername` inputs | Separate constrained TapDB principal bound to `/tmp/marvain-tapdb.json` for Hub and writer. |
 
-When Dot event delivery is enabled, its writer also needs SELECT, INSERT and
-UPDATE on `dot_event_subscriptions` and `dot_event_deliveries`. Provision
-the enabled Dot service's own tenant-bound runtime principal separately.
+Use a personal PlatformPowerUser profile for Ohio operator commands. Pass
+the explicit config, environment, profile and region on every invocation.
+Use the database owner's native TapDB 16 operator environment and the
+historical registries for adoption. Require PostgreSQL 18.6 tools and
+the supported Aurora writer patch. Manage the engine outside SAM.
 
-For the Ohio production stack, select the personal PlatformPowerUser SSO
-profile explicitly. Use the designated EC2 builder's instance role for
-image publication. When assigning an approved CloudFormation service
-role, pass `marvain deploy --execution-role-arn "$ROLE_ARN"`. The caller
-needs permission to pass it. Before database setup the operator can run
-`marvain deployment update-bootstrap-access --runtime-secret-arn "$RUNTIME_SECRET_ARN" --execution-role-arn "$ROLE_ARN"`
-against the recorded bootstrap stack, preserving its existing networking
-parameters. Submission starts an update. Use `marvain deployment bootstrap-network-status`
-for CloudFormation's disposition before starting owner operations.
+1. Run `marvain deployment migration-inputs` with the chosen execution role
+   name and target version. For the specific implicit PostgreSQL schema owner
+   case, `marvain deployment align-public-owner` names the database owner
+   explicitly. It refuses to take another owner's schema.
+2. Create each credential once with `marvain deployment create-database-secret`
+   and use native `tapdb db runtime-principal bootstrap` for each login.
+   Use `marvain_operational` with `marvain deployment grant-operational-access`
+   after creating the operational tables. The login gets no future-table,
+   delete or TapDB grants. Bind the separate TapDB runtime through its native
+   operator after migration at the hosted path. Use TLS with verify-full.
+3. The writer commits the resulting identifier in the TapDB inbox before
+   committing operational status. A redelivery reuses that result. Before
+   switching, reconcile old processed receipts with their written projections
+   through the TapDB ORM. Missing results require explicit adoption.
+   Dot stays disabled unless separately provisioned. Enabling it needs
+   an independent tenant binding and transport login, plus explicit grants on
+   the two Dot event tables for the service and writer.
+4. Build from an exported numeric tag on the approved Ohio EC2 host. Activate the
+   tagged tree at `/home/ubuntu/marvain-$RELEASE` and run the maintained
+   [release script](infrastructure/build_ohio_release.sh) in an ubuntu tmux
+   session with the tag, instance ID, builder role ARN, worker repository URI
+   and recognition repository URI in that order. It publishes both images and
+   packages SAM. The builder needs no database credentials.
+5. Use `marvain deployment prepare-release-config` with both published
+   digest URIs, version, runtime secret ARNs and TapDB username. It writes
+   a new private config with the selected personal profile. Keep the release
+   bundle and parameter file together. The administrator manages the
+   stack-specific Lambda permissions boundary and execution role.
+6. After database adoption and runtime binding, select the authorized
+   deployer profile explicitly. Deploy both services using the same release
+   with `marvain deploy --prebuilt-template "$SAM_TEMPLATE" --execution-role-arn "$ROLE_ARN"`.
+   Use the CloudFormation disposition for deployment and the LiveKit room
+   dispatch for routing. Keep the writer paused if the data cutover stops.
 
 ## Implementation Status
 
@@ -109,7 +135,7 @@ Email-domain admission and agent membership confer no graph permission.
 | `/api/dag/v2/object/{euid}` | Retrieve an exact persisted object. |
 | `/api/dag/v2/data?start_euid=...&depth=1` | Follow visible lineage from a returned identifier. |
 
-TapDB 15 binds each runtime login to its resolved configuration path. Hosted Hub
+TapDB 16 binds each runtime login to its resolved configuration path. Hosted Hub
 and writer processes share a runtime login. Dot requires a separate login whose
 tenant scope includes its configured agent UUID. The operator owns schema changes
 and template seeding. An existing pre-11 database requires TapDB’s reviewed
@@ -121,10 +147,10 @@ For local API startup set `MARVAIN_TAPDB_CONFIG_SOURCE=file` and
 principal. Keep operator credentials out of the runtime config.
 The former `initialize-prefixes` command has been retired. TapDB owns
 issuer registration during fresh schema application. On existing databases
-use its [preserved migration procedure](https://github.com/Daylily-Informatics/daylily-tapdb/blob/15.0.2/docs/operator-migrations.md)
+use its [preserved migration procedure](https://github.com/Daylily-Informatics/daylily-tapdb/blob/16.0.0/docs/operator-migrations.md)
 with the original issuance profile and a reviewed runtime binding.
 `marvain init tapdb` uses `MARVAIN_TAPDB_OPERATOR_CONFIG_PATH` on the
-operator host. The hosted builder command `marvain deployment initialize-canonical`
+operator host. For fresh databases only, the hosted builder command `marvain deployment initialize-canonical`
 accepts `--stage schema` or `--stage seed`. For Dot’s dedicated principal,
 pass `--dot-tenant-id` with its binding’s exact agent UUID.
 

@@ -139,8 +139,17 @@ def _record_payload() -> dict[str, Any]:
     }
 
 
+@pytest.fixture
+def operational(monkeypatch: pytest.MonkeyPatch) -> FakeConnection:
+    connection = FakeConnection()
+    inbox = SimpleNamespace(payload=_record_payload(), json_addl=None)
+    monkeypatch.setattr(writer, "operational_session", lambda: connection.session_scope(commit=True))
+    monkeypatch.setattr(writer, "get_inbox_message_by_machine_uuid", lambda session, key: inbox)
+    return connection
+
+
 def test_writer_retry_uses_native_inbox_and_does_not_duplicate_objects(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, operational: FakeConnection,
 ) -> None:
     store = FakeStore()
     receipt_statuses = iter(("received", "processed"))
@@ -188,12 +197,16 @@ def test_writer_retry_uses_native_inbox_and_does_not_duplicate_objects(
     ]
     assert received_payloads[0]["source_destination"] == "tapdb_writer"
     assert store.connection.commit_flags == [True, True]
-    assert len(store.connection.session.execute_calls) == 2
-    assert "status = 'written'" in store.connection.session.execute_calls[0][0]
-    assert "SELECT tapdb_euid, status" in store.connection.session.execute_calls[1][0]
+    assert not store.connection.session.execute_calls
+    assert len(operational.session.execute_calls) == 2
+    for sql, params in operational.session.execute_calls:
+        assert "status <> 'written'" in sql
+        assert params["tapdb_euid"] == first["semantic_id"]
 
 
-def test_writer_failure_is_retriable_and_records_sync_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_writer_failure_is_retriable_and_records_sync_failure(
+    monkeypatch: pytest.MonkeyPatch, operational: FakeConnection,
+) -> None:
     store = FakeStore()
     transitions: list[str] = []
 
@@ -215,9 +228,10 @@ def test_writer_failure_is_retriable_and_records_sync_failure(monkeypatch: pytes
         writer._dispatch_idempotent(_record_payload())
 
     assert transitions == ["processing"]
-    assert store.connection.commit_flags == [True, True]
-    assert len(store.connection.session.execute_calls) == 1
-    statement, params = store.connection.session.execute_calls[0]
+    assert store.connection.commit_flags == [True]
+    assert not store.connection.session.execute_calls
+    assert len(operational.session.execute_calls) == 1
+    statement, params = operational.session.execute_calls[0]
     assert "status = 'failed'" in statement
     assert params["last_error"] == "temporary TapDB failure"
 

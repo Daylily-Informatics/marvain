@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from agent_hub.dot_bridge.delivery import EventDeliveryRetry
+from agent_hub.operational_db import operational_session
 from agent_hub.semantic_outbox import (
     PersistedExternalReference,
     SemanticOutboxError,
@@ -19,7 +20,9 @@ from agent_hub.semantic_tapdb import (
     EXTERNAL_REFERENCE_TEMPLATE, TEMPLATE_CODES, DaylilyTapdbSemanticStore, GraphLinkWrite, GraphObjectRef, GraphObjectWrite,
     validate_marvain_template_pack, write_hosted_tapdb_runtime_config,
 )
-from daylily_tapdb.outbox.inbox import mark_inbox_processed, mark_inbox_processing, receive_message
+from daylily_tapdb.outbox.inbox import (
+    get_inbox_message_by_machine_uuid, mark_inbox_processed, mark_inbox_processing, receive_message,
+)
 from sqlalchemy import text
 
 if TYPE_CHECKING:
@@ -180,6 +183,7 @@ def _dispatch_in_session(
     envelope: SemanticEnvelope,
     store: DaylilyTapdbSemanticStore,
     session: Any,
+    operational: Any,
 ) -> dict[str, Any]:
     if envelope.action == "graph":
         raw_objects = payload.get("objects")
@@ -194,7 +198,7 @@ def _dispatch_in_session(
             if source.agent_id != envelope.agent_id:
                 raise ValueError("graph source reference is outside the agent scope")
             template = semantic_record_target(str(value.get("target_template_code") or ""))
-            row = session.execute(text("""SELECT tapdb_euid, status FROM semantic_sync_status
+            row = operational.execute(text("""SELECT tapdb_euid, status FROM semantic_sync_status
                 WHERE agent_id = CAST(:agent_id AS uuid) AND source_system = :source_system
                   AND source_table = :source_table AND source_id = CAST(:source_id AS uuid)
                   AND target_template_code = :template"""),
@@ -250,6 +254,7 @@ def _mark_sync_written(session: Any, *, envelope: SemanticEnvelope, semantic_id:
                 updated_at = now()
             WHERE agent_id = CAST(:agent_id AS uuid)
               AND idempotency_key = CAST(:idempotency_key AS uuid)
+              AND status <> 'written'
             RETURNING semantic_sync_id
             """
         ),
@@ -260,40 +265,20 @@ def _mark_sync_written(session: Any, *, envelope: SemanticEnvelope, semantic_id:
         },
     )
     if result.one_or_none() is None:
-        raise RuntimeError("semantic_sync_status row is missing for the queued semantic write")
+        existing = session.execute(
+            text("""
+                SELECT tapdb_euid FROM semantic_sync_status
+                WHERE agent_id = CAST(:agent_id AS uuid)
+                  AND idempotency_key = CAST(:idempotency_key AS uuid) AND status = 'written'
+            """),
+            {"agent_id": envelope.agent_id, "idempotency_key": str(envelope.idempotency_key)},
+        ).scalar_one_or_none()
+        if existing != semantic_id:
+            raise RuntimeError("Missing or conflicting Marvain projection for the TapDB receipt")
 
 
-def _load_written_semantic_id(session: Any, *, envelope: SemanticEnvelope) -> str:
-    result = session.execute(
-        text(
-            """
-            SELECT tapdb_euid, status
-            FROM semantic_sync_status
-            WHERE agent_id = CAST(:agent_id AS uuid)
-              AND idempotency_key = CAST(:idempotency_key AS uuid)
-            LIMIT 1
-            """
-        ),
-        {
-            "agent_id": envelope.agent_id,
-            "idempotency_key": str(envelope.idempotency_key),
-        },
-    )
-    row = result.one_or_none()
-    semantic_id = str(getattr(row, "tapdb_euid", "") or "").strip() if row is not None else ""
-    status = str(getattr(row, "status", "") or "").strip() if row is not None else ""
-    if not semantic_id or status != "written":
-        raise RuntimeError("processed semantic inbox receipt has no matching written sync row")
-    return semantic_id
-
-
-def _mark_sync_failed(
-    store: DaylilyTapdbSemanticStore,
-    *,
-    envelope: SemanticEnvelope,
-    error: Exception,
-) -> None:
-    with store.connection.session_scope(commit=True) as session:
+def _mark_sync_failed(*, envelope: SemanticEnvelope, error: Exception) -> None:
+    with operational_session() as session:
         result = session.execute(
             text(
                 """
@@ -305,6 +290,7 @@ def _mark_sync_failed(
                     updated_at = now()
                 WHERE agent_id = CAST(:agent_id AS uuid)
                   AND idempotency_key = CAST(:idempotency_key AS uuid)
+                  AND status <> 'written'
                 RETURNING semantic_sync_id
                 """
             ),
@@ -316,7 +302,7 @@ def _mark_sync_failed(
         )
         if result.one_or_none() is None:
             logger.error(
-                "semantic_sync_status row missing agent_id=%s idempotency_key=%s",
+                "No unfinished sync row agent_id=%s idempotency_key=%s",
                 envelope.agent_id,
                 envelope.idempotency_key,
             )
@@ -345,49 +331,56 @@ def _dispatch_idempotent(payload: dict[str, Any]) -> dict[str, Any]:
     store = _store(envelope.idempotency_key)
     event_transport = _handoff_event_transport(store, envelope)
     try:
-        with store.connection.session_scope(commit=True) as session:
-            receipt = receive_message(
-                session,
-                message_machine_uuid=envelope.idempotency_key,
-                payload=payload,
-                domain_code=store.domain_code,
-                issuer_app_code=store.owner_repo_name,
-                source_domain_code=store.domain_code,
-                source_issuer_app_code=store.owner_repo_name,
-                source_destination="tapdb_writer",
-            )
-            if receipt.status == "processed":
-                semantic_id = _load_written_semantic_id(session, envelope=envelope)
-                result = {
-                    "ok": True,
-                    "duplicate": True,
-                    "idempotency_key": str(envelope.idempotency_key),
-                    "receipt_id": str(receipt.receipt_machine_uuid),
-                    "semantic_id": semantic_id,
-                }
-            else:
-                if receipt.status != "received":
+        # Commit the native receipt before the operational projection. A retry
+        # after a transport failure must never manufacture a second graph.
+        with operational_session() as operational:
+            with store.connection.session_scope(commit=True) as session:
+                receipt = receive_message(
+                    session,
+                    message_machine_uuid=envelope.idempotency_key,
+                    payload=payload,
+                    domain_code=store.domain_code,
+                    issuer_app_code=store.owner_repo_name,
+                    source_domain_code=store.domain_code,
+                    source_issuer_app_code=store.owner_repo_name,
+                    source_destination="tapdb_writer",
+                )
+                inbox = get_inbox_message_by_machine_uuid(session, envelope.idempotency_key)
+                if inbox is None or inbox.payload != payload:
+                    raise RuntimeError("Inbox message missing or idempotency key reused for different content")
+                if receipt.status == "processed":
+                    semantic_id = (inbox.json_addl or {}).get("marvain_written_id")
+                    if not isinstance(semantic_id, str) or not semantic_id.strip():
+                        raise RuntimeError("Processed Marvain receipt requires explicit result adoption")
+                    written = {"ok": True, "semantic_id": semantic_id}
+                elif receipt.status == "received":
+                    mark_inbox_processing(session, envelope.idempotency_key)
+                    written = _dispatch_in_session(
+                        payload, envelope=envelope, store=store, session=session, operational=operational,
+                    )
+                    semantic_id = str(written.get("semantic_id") or "").strip()
+                    if not semantic_id:
+                        raise RuntimeError("semantic writer did not return a persisted TapDB identifier")
+                    # Replay output only. The graph and typed references remain authoritative.
+                    inbox.json_addl = {**(inbox.json_addl or {}), "marvain_written_id": semantic_id}
+                    mark_inbox_processed(session, envelope.idempotency_key)
+                else:
                     raise RuntimeError(f"semantic inbox message has non-retryable state: {receipt.status}")
-                mark_inbox_processing(session, envelope.idempotency_key)
-                written = _dispatch_in_session(payload, envelope=envelope, store=store, session=session)
-                semantic_id = str(written.get("semantic_id") or "").strip()
-                if not semantic_id:
-                    raise RuntimeError("semantic writer did not return a persisted TapDB identifier")
                 if event_transport is not None:
-                    event_transport.enqueue_handoff(session, command_id=envelope.idempotency_key,
-                                                    agent_id=envelope.agent_id, handoff_euid=semantic_id,
-                                                    occurred_at=receipt.received_dt)
-                _mark_sync_written(session, envelope=envelope, semantic_id=semantic_id)
-                mark_inbox_processed(session, envelope.idempotency_key)
+                    event_transport.enqueue_handoff(
+                        session, operational=operational, command_id=envelope.idempotency_key,
+                        agent_id=envelope.agent_id, handoff_euid=semantic_id, occurred_at=receipt.received_dt,
+                    )
                 result = {
                     **written,
-                    "duplicate": False,
+                    "duplicate": receipt.status == "processed",
                     "idempotency_key": str(envelope.idempotency_key),
                     "receipt_id": str(receipt.receipt_machine_uuid),
                 }
+            _mark_sync_written(operational, envelope=envelope, semantic_id=semantic_id)
     except Exception as exc:
         try:
-            _mark_sync_failed(store, envelope=envelope, error=exc)
+            _mark_sync_failed(envelope=envelope, error=exc)
         except Exception:
             logger.exception(
                 "Failed to persist TapDB writer failure agent_id=%s idempotency_key=%s",

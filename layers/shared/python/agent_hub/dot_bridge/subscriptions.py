@@ -21,6 +21,7 @@ from agent_hub.dot_bridge.delivery import CallbackError, callback_url, send_webh
 from agent_hub.dot_bridge.events import HANDOFF_READY, HandoffReadyEvent, handoff_event_definition
 from agent_hub.dot_bridge.service import DotBinding
 from agent_hub.memory_service import MemoryLayer, MemoryPurpose
+from agent_hub.operational_db import operational_session
 from agent_hub.secrets import get_secret_json
 from agent_hub.semantic_lifecycle import MarvainSemanticLifecycle
 from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore, TEMPLATE_CODES
@@ -98,8 +99,7 @@ class DotEventSubscriptions:
         ttl = timedelta(milliseconds=(self.settings.subscription_ttl_ms if ttl_ms is None else
                                      min(ttl_ms, self.settings.subscription_ttl_ms)))
         subscription_id = _subscription_id(binding, scene_euid, url)
-        with self.store.connection.session_scope(commit=True) as session:
-            view = self.store._read_view_for_session(session)
+        with operational_session() as session, self.store.read_view() as view:
             _authorized_scene(view, binding=binding, scene=scene, at=now, layer=MemoryLayer.EPISODE)
             row = session.execute(text("""
                 SELECT * FROM public.dot_event_subscriptions WHERE subscription_id = :id FOR UPDATE
@@ -143,16 +143,16 @@ class DotEventSubscriptions:
     def unsubscribe(self, *, binding: DotBinding, principal: DotOAuthPrincipal, scene_euid: str, url: str) -> None:
         self._authorize_account(binding, principal)
         subscription_id = _subscription_id(binding, scene_euid, url)
-        with self.store.connection.session_scope(commit=True) as session:
+        with operational_session() as session:
             session.execute(text("""
                 UPDATE public.dot_event_subscriptions SET stopped_at = now()
                 WHERE subscription_id = :id AND stopped_at IS NULL
             """), {"id": subscription_id})
 
     def enqueue_handoff(
-        self, session: Any, *, command_id: UUID, agent_id: str, handoff_euid: str, occurred_at: datetime,
+        self, session: Any, *, operational: Any, command_id: UUID, agent_id: str, handoff_euid: str, occurred_at: datetime,
     ) -> None:
-        """Queue pointer delivery in the canonical writer's transaction, after graph creation."""
+        """Read the canonical graph and stage a replayable operational delivery pointer."""
         view = self.store._read_view_for_session(session)
         handoff = view.get_object(handoff_euid)
         recipients = view.linked_objects(handoff_euid, relationship_type="ADDRESSED_TO")
@@ -164,7 +164,7 @@ class DotEventSubscriptions:
         event = HandoffReadyEvent(event_id=handoff.properties["handoff_ready_event_id"], occurred_at=occurred_at,
                                  handoff_euid=handoff_euid, scene_euid=scenes[0].semantic_id,
                                  recipient_principal_euid=recipients[0].semantic_id)
-        session.execute(text("""
+        operational.execute(text("""
             INSERT INTO public.dot_event_deliveries
                 (subscription_id, event_id, source_command_id, handoff_euid, occurred_at)
             SELECT subscription_id, CAST(:event AS uuid), CAST(:command AS uuid), :handoff, :occurred_at
@@ -178,7 +178,7 @@ class DotEventSubscriptions:
 
     def deliver_for_command(self, command_id: UUID) -> bool:
         """Return whether committed delivery pointers for this queue record are terminal."""
-        with self.store.connection.session_scope(commit=False) as session:
+        with operational_session() as session:
             keys = session.execute(text("""
                 SELECT subscription_id, event_id FROM public.dot_event_deliveries
                 WHERE source_command_id = CAST(:command AS uuid) AND state = 'pending'
@@ -191,7 +191,7 @@ class DotEventSubscriptions:
 
     def _deliver(self, subscription_id: str, event_id: UUID) -> bool:
         params = {"id": subscription_id, "event": event_id}
-        with self.store.connection.session_scope(commit=True) as session:
+        with operational_session() as session, self.store.read_view() as view:
             row = session.execute(text("""
                 SELECT subscription.*, delivery.handoff_euid, delivery.occurred_at
                 FROM public.dot_event_deliveries AS delivery
@@ -202,7 +202,6 @@ class DotEventSubscriptions:
             if row is None:
                 return False
             now = datetime.now(UTC)
-            view = self.store._read_view_for_session(session)
             if (row["stopped_at"] is not None or row["expires_at"] <= now or row["started_at"] > row["occurred_at"]
                     or not self._can_deliver(view, row, now)):
                 state, status, reason = "inactive", None, "scope_inactive"

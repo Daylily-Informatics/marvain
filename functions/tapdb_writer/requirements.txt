@@ -1,4 +1,4 @@
-daylily-tapdb==15.0.2
+daylily-tapdb==16.0.0
 cryptography
 daylily-auth-cognito[web,cli]==4.0.0
 python-jose[cryptography]

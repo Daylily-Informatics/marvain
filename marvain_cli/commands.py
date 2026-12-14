@@ -451,6 +451,102 @@ def deployment_worker_scale(count: int = Option(..., "--count", min=0, max=10)) 
         raise ClickException(str(exc)) from exc
 
 
+def deployment_resource_ids() -> None:
+    """List physical resources for scoped deployment policy authoring."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import deployment_resources
+
+    try:
+        _json(deployment_resources(ctx=_load()))
+    except (BotoCoreError, ClientError, ConfigError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_grant_operational_access() -> CommandPlan:
+    """Grant Marvain operational tables to its bootstrapped login."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import grant_operational_access
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _json(grant_operational_access(ctx=ctx))
+        except (BotoCoreError, ClientError, ConfigError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "role": "marvain_operational"})
+
+
+def deployment_align_public_owner() -> CommandPlan:
+    """Make the Marvain database owner the explicit owner of public for TapDB adoption."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import align_public_owner
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _json(align_public_owner(ctx=ctx))
+        except (BotoCoreError, ClientError, ConfigError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "schema": "public", "owner": "agenthub"})
+
+
+def deployment_inventory_failures(since_minutes: int = Option(..., "--since-minutes", min=1)) -> None:
+    """Find TapDB operator refusals in the last 1,000 lines of each recently written RDS log."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import inventory_failures
+
+    try:
+        _json(inventory_failures(ctx=_load(), since_minutes=since_minutes))
+    except (BotoCoreError, ClientError, ConfigError, OSError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_create_database_secret(
+    purpose: str = Option(..., "--purpose", help="operational or tapdb"),
+    username: str = Option(..., "--username", help="Distinct PostgreSQL login for this purpose."),
+) -> CommandPlan:
+    """Provision a new Secrets Manager credential. No database login or grant is created here."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import create_database_secret
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _json(create_database_secret(ctx=ctx, purpose=purpose, username=username))
+        except (BotoCoreError, ClientError, ConfigError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "purpose": purpose, "username": username})
+
+
+def deployment_migration_inputs(
+    execution_role_name: str = Option(..., "--execution-role-name"),
+    target_version: str = Option(..., "--target-version"),
+) -> None:
+    """Read engine versions, available upgrade paths, secret names and the selected IAM role."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import migration_inputs
+
+    try:
+        result = migration_inputs(ctx=_load(), execution_role_name=execution_role_name, target_version=target_version)
+    except (BotoCoreError, ClientError, ConfigError, OSError) as exc:
+        raise ClickException(str(exc)) from exc
+    _json(result)
+    if "iam_error" in result:
+        raise Exit(code=1)
+
+
 def deployment_database_power(action: str = Option(..., "--action", help="start, stop or status")) -> None:
     """Start, temporarily stop or read the state of the selected Aurora cluster."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -495,6 +591,22 @@ def deployment_browser_activation(
     from marvain_cli.browser_activation import browser_activation
     _json(browser_activation(_load(), phase=phase, agent_id=agent_id, owner_email=owner_email,
                              space_name=space_name, person_name=person_name))
+
+
+def deployment_prepare_release_config(
+    destination: str = Option(..., "--destination"), version: str = Option(..., "--version"),
+    worker_image: str = Option(..., "--worker-image"), recognition_image: str = Option(..., "--recognition-image"),
+    operational_secret: str = Option(..., "--operational-secret"), tapdb_secret: str = Option(..., "--tapdb-secret"),
+    tapdb_user: str = Option(..., "--tapdb-user"),
+) -> CommandPlan:
+    """Stage an isolated deployment config from a release and its runtime identities."""
+    from marvain_cli.deployment import prepare_release_config
+
+    return _plan_receipt(
+        prepare_release_config, _load(), destination=destination, version=version,
+        worker_image=worker_image, recognition_image=recognition_image, operational_secret=operational_secret,
+        tapdb_secret=tapdb_secret, tapdb_user=tapdb_user,
+    )
 
 
 def deployment_set_parameter(
@@ -1317,6 +1429,15 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("builder-power-state", deployment_builder_power_state, required_policy(supports_json=True)),
             ("worker-scale", deployment_worker_scale, required_policy(mutates_state=True, long_running=True, supports_json=True)),
             ("database-power", deployment_database_power, required_policy(mutates_state=True, supports_json=True)),
+            ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
+            ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
+            ("inventory-failures", deployment_inventory_failures, required_policy(supports_json=True)),
+            ("grant-operational-access", deployment_grant_operational_access,
+             required_policy(mutates_state=True, supports_json=True), apply_plan),
+            ("align-public-owner", deployment_align_public_owner,
+             required_policy(mutates_state=True, supports_json=True), apply_plan),
+            ("create-database-secret", deployment_create_database_secret,
+             required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("database-schedule", deployment_database_schedule, required_policy(mutates_state=True, supports_json=True)),
             ("complete-target", deployment_complete_target, required_policy(mutates_state=True)),
             ("publish-image", deployment_publish_image, required_policy(mutates_state=True, long_running=True, supports_json=True)),
@@ -1329,6 +1450,8 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
              required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("bootstrap-network-status", deployment_bootstrap_network_status, required_policy(supports_json=True)),
             ("initialize-canonical", deployment_initialize_canonical, required_policy(mutates_state=True, long_running=True, supports_json=True)),
+            ("prepare-release-config", deployment_prepare_release_config,
+             required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("set-parameter", deployment_set_parameter, required_policy(mutates_state=True), apply_plan),
             ("prepare-recognition-repository", deployment_recognition_repository, required_policy(mutates_state=True, supports_json=True)),
             ("browser-activation", deployment_browser_activation, required_policy(mutates_state=True, supports_json=True)),
