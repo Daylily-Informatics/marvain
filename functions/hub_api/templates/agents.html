@@ -6,7 +6,7 @@
 <div class="page-header">
   <div>
     <h1 class="page-title"><i class="fas fa-robot"></i> Agents</h1>
-    <p class="text-muted">AI agents you can interact with and manage</p>
+    <p class="text-muted">Create an assistant and manage who can access it. You become the owner of agents you create.</p>
   </div>
   <div class="page-actions">
     <button type="button" class="btn btn-primary" onclick="Marvain.showCreateAgentModal()">
@@ -16,6 +16,7 @@
 </div>
 
 <!-- Role Summary -->
+{% if agents %}
 <div class="grid grid-4 mb-lg">
   <div class="stat-card">
     <div class="card-icon success"><i class="fas fa-crown"></i></div>
@@ -46,6 +47,15 @@
     </div>
   </div>
 </div>
+
+<!-- Agent Lifecycle Visibility -->
+<details class="card mb-lg lifecycle-visibility-card">
+  <summary class="card-header">Advanced agent settings</summary>
+  <div class="card-body">
+    <p>Open an agent to manage its members, persona, lifecycle requests and history.</p>
+  </div>
+</details>
+{% endif %}
 
 <!-- Agents List -->
 <div class="card">
@@ -96,7 +106,7 @@
             </div>
           </div>
           <div class="agent-actions">
-            <a href="/agents/{{ agent.agent_id }}" class="btn btn-sm btn-primary">
+            <a href="{{ url_for('gui_agent_detail', agent_id=agent.agent_id) }}" class="btn btn-sm btn-primary">
               <i class="fas fa-eye"></i> View
             </a>
             {% if agent.role in ['owner', 'admin'] %}
@@ -167,7 +177,7 @@ function filterAgents() {
 }
 
 function manageMembers(agentId) {
-  window.location.href = '/agents/' + agentId + '#members';
+  window.location.href = Marvain.path('/agents/' + agentId + '#members');
 }
 
 function submitCreateAgent(event) {
@@ -179,7 +189,7 @@ function submitCreateAgent(event) {
   };
   
   Marvain.showLoading('Creating agent...');
-  Marvain.api('/api/agents', { method: 'POST', body: JSON.stringify(data), headers: {'Content-Type': 'application/json'} })
+  Marvain.api(Marvain.path('/v1/agents'), { method: 'POST', body: JSON.stringify(data), headers: {'Content-Type': 'application/json'} })
     .then(() => {
       Marvain.hideLoading();
       Marvain.showToast('success', 'Created', 'Agent created successfully');
@@ -193,12 +203,7 @@ function submitCreateAgent(event) {
 }
 
 Marvain.showCreateAgentModal = function() {
-  document.getElementById('create-agent-modal').style.display = 'flex';
-};
-
-Marvain.hideModal = function(id) {
-  document.getElementById(id).style.display = 'none';
+  Marvain.showModal('create-agent-modal');
 };
 </script>
 {% endblock %}
-

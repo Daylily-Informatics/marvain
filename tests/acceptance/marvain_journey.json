@@ -1,0 +1,174 @@
+{
+  "schema": "marvain.acceptance.journey.v1",
+  "description": "The actual Chrome-to-Marvain journey; extend only when a feature has a user acceptance receipt.",
+  "proven_features": [
+    {
+      "id": "chrome_voice_reply",
+      "accepted_on": "2026-11-09",
+      "acceptance": "Connected and Marvain responds",
+      "hub_release": "4.0.7",
+      "responder_release": "4.0.3",
+      "steps": [
+        "Deploy the selected tagged Hub to the existing Ohio stack through Marvain CLI.",
+        "Sign in through Marvain Cognito Hosted UI using the allowed Google account.",
+        "Select the existing INITagent and laptop space, with the owner linked to John.",
+        "Prepare the private retain-all browser binding and canonical scene/session using the owning browser-activation operation.",
+        "Activate the AWS responder and use its owning service result.",
+        "Open Live Session in Chrome and select laptop.",
+        "Click Join, allow microphone access, and say Hello Marvain.",
+        "Hear a spoken Marvain response, then click Leave."
+      ],
+      "automated_entrypoint": "test_marvain_journey.py::test_chrome_voice_reply"
+    },
+    {
+      "id": "cross_session_recall",
+      "accepted_on": "2026-11-10",
+      "acceptance": "this works great. however, the leave and join processes are really slow",
+      "hub_release": "4.0.12",
+      "responder_release": "4.0.12",
+      "session_ids": [
+        "1badf345-7fdc-4682-a38a-5c189ea2630f",
+        "c14ea07a-2435-4339-aeaa-3bfd4e30d477"
+      ],
+      "steps": [
+        "Join the existing laptop space and speak a distinctive recall marker.",
+        "Click Leave, then Join to create a different session.",
+        "Ask for the marker without repeating the answer.",
+        "Hear the correct marker recalled, confirmed by the human."
+      ],
+      "automated_entrypoint": "test_marvain_journey.py::test_cross_session_recall",
+      "execution": "attended browser interaction; automated test source written, not run"
+    },
+    {
+      "id": "spoken_camera_observation",
+      "steps": [
+        "Join a new session after loading the released Live Session page.",
+        "Enable Camera and confirm the live preview stays visible.",
+        "Ask aloud what Marvain can see; confirm its description matches visible content.",
+        "Change the view and ask again; confirm it describes the new frame.",
+        "Disable Camera and ask again; confirm it reports that the camera is off."
+      ],
+      "accepted_on": "2026-11-10",
+      "acceptance": [
+        "Both views described correctly",
+        "Correctly reports camera off; I\u2019ve left"
+      ],
+      "hub_release": "4.0.14",
+      "responder_release": "4.0.14",
+      "automated_entrypoint": "test_marvain_journey.py::test_spoken_camera_observation",
+      "execution": "attended browser interaction; automated test source written, not run"
+    },
+    {
+      "id": "voice_enrollment",
+      "accepted_on": "2026-11-10",
+      "acceptance": "i approved both voice and face enrollment",
+      "hub_release": "4.0.16",
+      "steps": [
+        "Sign in and open People & Consent.",
+        "Grant the intended consent and select the person and capture space.",
+        "Capture and upload the voice sample.",
+        "Review the enrollment proposal in Recognition and approve it."
+      ],
+      "execution": "attended user capture and approval; not proof of a fresh identity match"
+    },
+    {
+      "id": "rekognition_face_enrollment",
+      "accepted_on": "2026-11-10",
+      "acceptance": "i approved both voice and face enrollment",
+      "hub_release": "4.0.16",
+      "steps": [
+        "Sign in and open People & Consent.",
+        "Grant the intended consent and select the person and capture space.",
+        "Capture and upload the face sample.",
+        "Review the enrollment proposal in Recognition and approve it."
+      ],
+      "execution": "attended user capture and approval; not proof of a fresh identity match"
+    },
+    {
+      "id": "quiet_typed_face_recognition",
+      "accepted_on": "2026-11-10",
+      "acceptance": "Yes, I heard it",
+      "hub_release": "4.0.18",
+      "responder_release": "4.0.17",
+      "session_ids": [
+        "3ae26881-c572-48d8-83fa-3e08b76d36a4"
+      ],
+      "steps": [
+        "Use the existing approved face reference and active consent.",
+        "Join the laptop space with Turn microphone on when joining unchecked.",
+        "Type a greeting and hear the reply while Mic Off remains enabled.",
+        "Enable Camera with the enrolled face alone in view.",
+        "Type Recognize my face from the camera using the approved face reference.",
+        "Observe Fresh face comparison: John in the lifecycle events and hear the matching reply."
+      ],
+      "automated_entrypoint": "test_marvain_journey.py::test_quiet_typed_face_recognition",
+      "execution": "attended browser interaction and explicit human audio acceptance; automated test source written, not run",
+      "not_proven": [
+        "liveness",
+        "sensitive_action_authorization",
+        "face_mismatch_handling",
+        "voice_identity",
+        "dog_identity"
+      ]
+    }
+  ],
+  "pending_features": [
+    {
+      "id": "space_granted_saved_moments",
+      "status": "not_accepted",
+      "steps": [
+        "Open Spaces then Saved moments for laptop; explicitly grant Snapshots + short clips, request or relevant event, and a chosen maximum clip duration.",
+        "Load the new Live Session page, Join with Mic Off, and enable Camera yourself.",
+        "Type Save a snapshot of this with a reason; observe a stored receipt and the photo in the gallery.",
+        "Request a five-second silent clip, observe the capture status, then play the saved clip in the gallery.",
+        "Use a relevant conversation event within the granted guidance and confirm the capture records trigger=event and its concrete reason.",
+        "Rejoin the same space and ask which camera moments were saved; retain reasons as intent rather than visual facts.",
+        "Turn saved moments Off and request another capture; expect refusal. Another space has no inherited grant.",
+        "Cancel a clip or disable Camera during capture; no saved moment should be uploaded. Existing separate session archival is unchanged."
+      ],
+      "execution": "Pending user grant and attended acceptance; no automated run"
+    },
+    {
+      "id": "either_modality_identifies_same_person",
+      "status": "not_accepted"
+    },
+    {
+      "id": "conflicting_modalities_block_sensitive_operation",
+      "status": "not_accepted"
+    },
+    {
+      "id": "private_memory_export_identity_check",
+      "status": "not_accepted"
+    },
+    {
+      "id": "sensitive_action_approval_identity_check",
+      "status": "not_accepted"
+    },
+    {
+      "id": "consent_and_enrollment_revocation",
+      "status": "not_accepted"
+    },
+    {
+      "id": "dog_identity",
+      "status": "not_accepted",
+      "steps": [
+        "Open Dogs, select laptop, and register the dog with caretaker permission.",
+        "Upload clear individual-dog photos from several views and explicitly approve the outlined reference dog.",
+        "Join Live Session with Mic Off, enable Camera, and type Recognize the dog from the camera.",
+        "Confirm the fresh comparison and audible tentative match on a different view of the enrolled dog.",
+        "Show a different dog and an absent or obscured dog; unsupported identities must remain unknown.",
+        "Rejoin and ask about the dog encounter; recall must retain its time, evidence, and uncertainty."
+      ],
+      "execution": "Pending attended enrollment and acceptance; no automated run"
+    },
+    {
+      "id": "two_location_recall",
+      "status": "not_accepted"
+    },
+    {
+      "id": "multi_person_speaker_attribution",
+      "status": "not_accepted",
+      "requirement": "DAY-31: attributed turns, linked voice/face identity, addressees, unknown/overlap handling, corrections and per-person recall"
+    }
+  ]
+}

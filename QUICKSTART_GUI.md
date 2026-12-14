@@ -7,7 +7,7 @@ This guide walks you through the complete GUI-driven workflow for Marvain: from 
 | Requirement | Why | Check |
 |-------------|-----|-------|
 | AWS account + named profile | Hosts the Hub (Aurora, Lambda, S3, Cognito) | `aws sts get-caller-identity --profile <your-profile>` |
-| Conda (Miniconda/Mambaforge) | Python 3.11 environment manager | `conda --version` |
+| Conda (Miniconda/Mambaforge) | Python 3.12 environment manager | `conda --version` |
 | AWS SAM CLI | Builds and deploys the CloudFormation stack | `sam --version` |
 | Docker | SAM uses it to build Lambda layers | `docker info` |
 | Git | Clone the repo | `git --version` |
@@ -40,6 +40,10 @@ marvain config init \
 > **Treat this config as secret** once you run `bootstrap` — it will contain a device token.
 
 ## 3) Build and Deploy
+
+Review the [deployment prerequisites](README.md#marvain-41-deployment) first.
+Provision the runtime identities and use the designated EC2 builder for
+final tagged container images. Skip database initialization on upgrades.
 
 ```sh
 # Build Lambda functions + layers
@@ -88,10 +92,10 @@ aws secretsmanager put-secret-value \
 ## 6) Create a Cognito User
 
 ```sh
-marvain cognito create-user <your-email> --password '<YourPassword123!>'
+marvain cognito create-user <your-email> --password-stdin
 ```
 
-This creates a user in the Cognito User Pool and sets a permanent password. You'll use this to log in to the GUI.
+This opens a hidden password prompt in a terminal (or consumes one password line from stdin), creates the user in the Cognito User Pool, and sets a permanent password. The password is never placed in command history or config. You'll use this account to log in to the GUI.
 
 ## 7) Bootstrap Your First Agent
 
@@ -108,15 +112,18 @@ The device token is saved to your config file automatically.
 
 ## 8) Start the GUI
 
+Set `MARVAIN_TAPDB_CONFIG_PATH` to the absolute TapDB 15 runtime config
+bound to this local login. For automation, use the [Hub API](docs/authorization.md).
+
 ```sh
 # Start the local GUI server (runs in background)
-marvain gui start --no-https
+marvain gui start --https
 
 # Check it's running
 marvain gui status
 ```
 
-Open **http://localhost:8084** in your browser. You'll be redirected to Cognito for login.
+Open [https://localhost:8084/](https://localhost:8084/) to sign in via Cognito.
 
 ## 8b) Remote Access via Tailscale (Recommended)
 
@@ -139,9 +146,9 @@ marvain gui restart --no-https
 4. Update Cognito callback/logout URLs to include the Tailscale URL (redeploy stack with parameter overrides):
 
 ```sh
-marvain deploy --no-guided --parameter-overrides \\
-  GuiCallbackUrls="http://localhost:8084/auth/callback,https://localhost:8084/auth/callback,${PUBLIC_BASE_URL}/auth/callback" \\
-  GuiLogoutUrls="http://localhost:8084/logged-out,https://localhost:8084/logged-out,${PUBLIC_BASE_URL}/logged-out"
+marvain deployment set-parameter --name GuiCallbackUrls --value "https://localhost:8084/auth/callback,${PUBLIC_BASE_URL}/auth/callback"
+marvain deployment set-parameter --name GuiLogoutUrls --value "https://localhost:8084/logged-out,${PUBLIC_BASE_URL}/logged-out"
+marvain deploy --no-guided
 ```
 
 After this, login should work from any Tailscale-connected device.
@@ -232,7 +239,7 @@ INFO  worker | Waiting for room dispatch...
 
 ## 10) Talk to Your Agent
 
-1. Navigate to **http://localhost:8084/livekit-test**
+1. Navigate to [https://localhost:8084/livekit-test](https://localhost:8084/livekit-test)
 2. Select your **space** from the dropdown
 3. Click **Join Room**
 4. Grant microphone permission when prompted
@@ -481,7 +488,7 @@ Notes:
 |---------|-------------|
 | `marvain gui start` | Start GUI server (background) |
 | `marvain gui start --foreground` | Start in foreground |
-| `marvain gui start --no-https` | Start without TLS |
+| `marvain gui start --no-https` | Only behind a TLS proxy with an explicit HTTPS `PUBLIC_BASE_URL` |
 | `marvain gui start --port 9000` | Custom port |
 | `marvain gui stop` | Stop GUI server |
 | `marvain gui restart` | Stop then start |

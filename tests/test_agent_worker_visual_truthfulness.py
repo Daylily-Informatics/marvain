@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -21,7 +22,8 @@ def _load_agent_worker_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    with mock.patch.dict(os.environ, {"LIVEKIT_AGENT_NAME": "forge"}):
+        spec.loader.exec_module(mod)
     return mod
 
 
@@ -38,11 +40,16 @@ def test_visual_guard_is_always_added_to_agent_instructions() -> None:
                 name="Test",
                 instructions="Base persona.",
                 source="test",
-            )
+            ),
+            scene_euid="test-scene",
+            session_euid="test-session",
+            camera_observer=mock.AsyncMock(return_value={"ok": False, "error": "camera_is_off"}),
+            face_recognizer=mock.AsyncMock(return_value={"ok": False, "error": "camera_is_off"}),
+            dog_recognizer=mock.AsyncMock(return_value={"ok": False, "error": "camera_is_off"}),
         )
 
     assert "Vision / Sensor Truthfulness" in captured["text"]
-    assert "do not claim that you can see" in captured["text"]
+    assert "call observe_camera" in captured["text"]
     assert "Current Session Visual Observations" in captured["text"]
 
 
@@ -74,6 +81,9 @@ def test_worker_does_not_promote_artifact_only_visual_message_to_observation() -
 
     assert "visual.artifact_reference" in worker_text
     assert "artifact reference only; no visual observation text" in worker_text
+    assert '"type": "visual_observation_ack"' in worker_text
+    assert '"ok": False' in worker_text
+    assert '"error": "camera_enabled_but_visual_analysis_unavailable"' in worker_text
     assert "A visual observation artifact was captured, but no description was available." not in worker_text
 
 
@@ -105,6 +115,7 @@ def test_openai_response_text_extractor_handles_output_content() -> None:
 
 def test_context_block_includes_current_session_visual_observation_text() -> None:
     worker = _load_agent_worker_module()
+    captured_at = datetime.now(timezone.utc).isoformat()
 
     context = worker._build_context_block(
         [
@@ -114,6 +125,7 @@ def test_context_block_includes_current_session_visual_observation_text() -> Non
                 "payload": {
                     "description": "A user is standing by the kitchen counter.",
                     "artifact_key": "recognition/frame.jpg",
+                    "captured_at": captured_at,
                 },
             }
         ],
@@ -142,3 +154,51 @@ def test_context_block_ignores_visual_observation_from_prior_session() -> None:
 
     assert "Current Session Visual Observations" not in context
     assert "laptop screen" not in context
+
+
+def test_context_block_ignores_expired_visual_observation() -> None:
+    worker = _load_agent_worker_module()
+    now = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
+
+    context = worker._build_current_visual_observation_block(
+        [
+            {
+                "type": "visual.observation",
+                "session_id": "session-1",
+                "payload": {
+                    "description": "A stale frame shows a laptop.",
+                    "captured_at": (now - timedelta(seconds=30)).isoformat(),
+                },
+            }
+        ],
+        current_session_id="session-1",
+        now=now,
+    )
+
+    assert context == ""
+
+
+def test_context_block_stops_at_latest_camera_invalidation() -> None:
+    worker = _load_agent_worker_module()
+    now = datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc)
+
+    context = worker._build_current_visual_observation_block(
+        [
+            {
+                "type": "visual.observation_invalidated",
+                "payload": {"session_id": "session-1", "reason": "camera_off"},
+            },
+            {
+                "type": "visual.observation",
+                "payload": {
+                    "session_id": "session-1",
+                    "description": "A frame captured before camera-off.",
+                    "captured_at": (now - timedelta(seconds=1)).isoformat(),
+                },
+            },
+        ],
+        current_session_id="session-1",
+        now=now,
+    )
+
+    assert context == ""

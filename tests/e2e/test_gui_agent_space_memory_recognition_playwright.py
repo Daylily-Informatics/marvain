@@ -242,7 +242,7 @@ class _WorkflowState:
             "model": "round4-gui-worker",
             "confidence": 1.0,
             "lifecycle_state": "candidate",
-            "tapdb_euid": "MVN-MEMORY-CANDIDATE-ROUND4",
+            "tapdb_euid": "tapdb-fixture-memory-candidate",
             "created_at": "2026-04-27T12:00:03+00:00",
             "reviewed_at": None,
             "agent_name": self.active_session["agent_name"] if self.active_session else "Round 4 Agent",
@@ -276,7 +276,7 @@ class _WorkflowState:
                     "modality": "text",
                     "confidence": 1.0,
                     "related_memory_ids": [],
-                    "tapdb_euid": f"MVN-MEMORY-ROUND4-{tier.upper()}",
+                    "tapdb_euid": f"tapdb-fixture-memory-{tier}",
                     "source_event_id": params["event_id"],
                 }
             )
@@ -458,7 +458,6 @@ def gui_module(workflow_state):
     mod = helpers._load_hub_app_module()
     fake_db = _WorkflowDb(helpers, workflow_state)
     fake_s3 = helpers._FakeS3()
-    helpers._install_semantic_tapdb_fake()
     mod.validate_configuration_or_fail = lambda: None
     mod._cfg = dataclasses.replace(
         mod._cfg,
@@ -601,7 +600,14 @@ class FakeMediaRecorder {
 }
 Object.defineProperty(window, 'MediaRecorder', {value: FakeMediaRecorder, configurable: true});
 Object.defineProperty(navigator, 'mediaDevices', {
-  value: { getUserMedia: async () => new MediaStream() },
+  value: {
+    getUserMedia: async () => new MediaStream(),
+    enumerateDevices: async () => [
+      {kind: 'audioinput', deviceId: 'test-mic', label: 'Test Microphone'},
+      {kind: 'audiooutput', deviceId: 'test-speaker', label: 'Test Speaker'},
+      {kind: 'videoinput', deviceId: 'test-camera', label: 'Test Camera'}
+    ]
+  },
   configurable: true
 });
 HTMLCanvasElement.prototype.getContext = function() {
@@ -618,6 +624,7 @@ Object.defineProperty(HTMLMediaElement.prototype, 'videoHeight', {get() { return
 def test_gui_creates_agent_space_and_conversation_stores_all_memory_tiers(browser_page, workflow_state) -> None:
     sync_api = pytest.importorskip("playwright.sync_api")
     page = browser_page
+    page.add_init_script(MEDIA_CAPTURE_STUB)
     page.route(
         "**/livekit-client.umd.min.js",
         lambda route: route.fulfill(status=200, content_type="text/javascript", body=LIVEKIT_BROWSER_STUB),
@@ -633,8 +640,8 @@ def test_gui_creates_agent_space_and_conversation_stores_all_memory_tiers(browse
         space = workflow_state.create_space(payload)
         _json_response(route, {"ok": True, "space_id": space["space_id"], "space": space})
 
-    page.route("**/api/agents", create_agent)
-    page.route("**/api/spaces", create_space)
+    page.route("**/v1/agents", create_agent)
+    page.route("**/v1/spaces", create_space)
 
     page.goto("/agents", wait_until="domcontentloaded")
     page.get_by_role("button", name="Create Agent").first.click()

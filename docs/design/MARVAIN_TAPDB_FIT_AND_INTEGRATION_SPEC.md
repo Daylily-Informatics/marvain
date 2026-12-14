@@ -1,5 +1,7 @@
 # MARVAIN_TAPDB_FIT_AND_INTEGRATION_SPEC.md
 
+> **Historical design note, 9 November 2026:** The approved Waves 1–4 baseline uses TapDB as the canonical semantic store. The current contract is [/Users/jmajor/projects/marvain/docs/design/20261109_marvain_4x_actor_memory_scene_contract.md](/Users/jmajor/projects/marvain/docs/design/20261109_marvain_4x_actor_memory_scene_contract.md). Statements below that TapDB is absent, that adoption is undecided, or that dual-writing/extra consistency tests are mandatory are superseded. Retained source descriptions are historical, not a current deployment assessment; no migration or test execution is authorized by this document.
+
 ## 1. Executive summary
 
 TapDB should be used, if adopted, as Marvain's durable semantic object graph, provenance, lineage, lifecycle, and relationship-audit substrate. It should not replace pgvector recall, biometric vector tables, SQS queues, DynamoDB WebSocket connection state, S3 media/artifact storage, or LiveKit media transport.
@@ -25,13 +27,13 @@ TapDB is not a generic graph database. It is a small template/instance/lineage s
 ## 3. Current Marvain persistence map
 
 - Aurora/PostgreSQL via RDS Data API: `sql/*.sql`, read/write through `layers/shared/python/agent_hub/rds_data.py`.
-- Memories and pgvector recall: `memories` table in `sql/001_init.sql`, enriched by `sql/012_rich_memories.sql`; endpoints in `functions/hub_api/api_app.py`; planner writes in `functions/planner/handler.py`.
+- Memories and pgvector recall: `memories` in the canonical `sql/schema.sql`; endpoints in `functions/hub_api/api_app.py`; planner writes in `functions/planner/handler.py`.
 - Events: `events` table; ingestion endpoint in `functions/hub_api/api_app.py`; planner consumes through `TranscriptQueue`.
 - Identity/account/person/consent: `agents`, `users`, `agent_memberships`, `people`, `consent_grants`, `person_accounts`; code in `api_app.py`, `auth.py`, `memberships.py`.
 - Devices/presence: `devices`, `presence`; code in `api_app.py`, `auth.py`, `apps/remote_satellite/*`.
-- Biometrics: `voiceprints`, `faceprints` in `sql/014_biometrics.sql`; endpoints in `api_app.py`; worker in `apps/recognition_worker/worker.py`.
+- Biometrics: `voiceprints` and `faceprints` in `sql/schema.sql`; endpoints in `api_app.py`; worker in `apps/recognition_worker/worker.py`.
 - Actions/tools: `actions`, `action_auto_approve_policies`, `action_policy_decisions`; code in `action_service.py`, `tool_runner/handler.py`, `tools/*`.
-- Integration messages/accounts/sync state: `sql/017_*` through `sql/019_*`; code in `layers/shared/python/agent_hub/integrations/*`.
+- Integration messages, accounts, and sync state: `sql/schema.sql`; code in `layers/shared/python/agent_hub/integrations/*`.
 - DynamoDB: `WsConnectionsTable`, `WsSubscriptionsTable` in `template.yaml`; code in `functions/ws_*` and `broadcast.py`.
 - SQS: `TranscriptQueue`, `ActionQueue`, `RecognitionQueue`, `IntegrationQueue` in `template.yaml`.
 - S3: `ArtifactBucket`, `AuditBucket` in `template.yaml`; artifact upload endpoint and audit helper.
@@ -142,7 +144,7 @@ Each template should define `json_addl_schema`, lifecycle state enum, external M
 - TapDB writes are idempotent at the Marvain source-object level.
 - TapDB failures create observable retry/dead-letter state and must not fabricate memory, consent, recognition, or action lifecycle state.
 - Projection rebuilds must be repeatable from canonical TapDB plus immutable artifacts/events where possible.
-- Marvain must not package or fork TapDB-owned schema; schema initialization uses the installed `daylily-tapdb[admin]==6.0.5` package assets/APIs.
+- Marvain must not package or fork TapDB-owned schema; schema initialization uses the installed `daylily-tapdb[admin]==6.0.8` package assets/APIs.
 
 ## 12. Performance and operational risks
 

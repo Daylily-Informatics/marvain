@@ -1,25 +1,25 @@
 """Full Hub application with both API and GUI routes.
 
-This module is for LOCAL DEVELOPMENT ONLY. It includes:
+This module is served locally and through the Lambda entrypoint. It includes:
 - All API routes from api_app.py
 - GUI routes (login, callback, logout, home, profile, livekit-test, agent detail)
 
-For Lambda deployment, use api_app.py instead (via lambda_handler.py).
+Browser authentication is owned by daylily-auth-cognito.
 """
 
 from __future__ import annotations
 
-import base64
-import dataclasses
 import html
 import json
 import logging
 import os
 import secrets
+import socket
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+from urllib.parse import urlencode
 
 from agent_hub.action_service import (
     ActionServiceError,
@@ -38,13 +38,7 @@ from agent_hub.auth import (
     lookup_cognito_user_by_email,
 )
 from agent_hub.broadcast import broadcast_event
-from agent_hub.cognito import (
-    CognitoAuthError,
-    CognitoUserInfo,  # noqa: F401 — used via module attr in tests
-    build_login_url,
-    build_logout_url,
-    get_user_info_from_tokens,
-)
+from agent_hub.browser_session_auth import MarvainBrowser
 from agent_hub.livekit_tokens import mint_livekit_join_token  # noqa: F401 — used via module attr in tests
 from agent_hub.memberships import (
     SpaceInfo,  # noqa: F401 — used via module attr in tests
@@ -55,10 +49,16 @@ from agent_hub.memberships import (
     revoke_membership,
     update_membership,
 )
+from agent_hub.memory_classifier import (
+    MemoryClassifierUnavailable,
+    classify_memory_event,
+    memory_classifier_from_environment,
+)
 from agent_hub.memory_taxonomy import (
-    classify_memory_kinds,
     memory_kind_options,
+    memory_provenance_options,
     normalize_memory_kind,
+    normalize_memory_provenance_class,
 )
 from agent_hub.personas import DEFAULT_AGENT_PERSONA_INSTRUCTIONS, DEFAULT_AGENT_PERSONA_NAME
 from agent_hub.secrets import get_secret_json
@@ -66,32 +66,31 @@ from agent_hub.session_tokens import mint_ws_session_token
 
 # Import the API app and its shared state
 from api_app import (
+    RecognitionReviewIn,
+    review_recognition_hypothesis,
     LiveKitTokenIn,
     LiveKitTokenOut,
     _get_db,
     _get_s3,
     _get_sqs,
     _mint_livekit_token_for_user,
+    _parse_json_obj,
     _session_secret,
     api_app,
     get_config,
 )
-from daylily_auth_cognito.browser.session import (
-    CONFIG_STATE_KEY,
-    CognitoWebAuthError,
-    CognitoWebSessionConfig,
-    SessionPrincipal,
-    clear_session_principal,
-    complete_cognito_callback,
-    load_session_principal,
+from api_app import (
+    get_user as canonical_get_user,
+    require_graph_reader,
 )
-from daylily_tapdb.web import TapdbHostBridge, TapdbHostNavLink, create_tapdb_dag_router, create_tapdb_web_app
-from fastapi import FastAPI as _FastAPI
-from fastapi import HTTPException, Request
+from daylily_auth_cognito.errors import AccessDenied, InvalidCredentials, Unavailable
+from daylily_tapdb.web import TapdbHostBridge, TapdbHostNavLink, create_tapdb_gui_app
+from fastapi import Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 
 logger = logging.getLogger(__name__)
@@ -174,9 +173,7 @@ def _validate_critical_secrets(cfg) -> list[str]:
 
     # 5. Session Secret (required for secure sessions)
     if not cfg.session_secret_key and not cfg.session_secret_arn:
-        errors.append(
-            "SESSION_SECRET_KEY or SESSION_SECRET_ARN not set - sessions will use random key (not persistent)"
-        )
+        errors.append("SESSION_SECRET_KEY or SESSION_SECRET_ARN not set")
 
     return errors
 
@@ -196,6 +193,7 @@ def validate_configuration_or_fail():
 
 # Use the API app as the base - all API routes are already defined
 app = api_app
+CANONICAL_USER_DEPENDENCY = canonical_get_user
 
 # Get config from api_app
 _cfg = get_config()
@@ -208,13 +206,50 @@ _STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
 # Setup Jinja2 templates
-templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+templates = Jinja2Templates(
+    directory=str(_TEMPLATES_DIR),
+    context_processors=[lambda request: {"root_path": str(request.scope.get("root_path", ""))}],
+)
+
+
+def _browser_error_response(request: Request) -> bool:
+    if request.url.path.startswith(("/v1/", "/api/")):
+        return False
+    return "text/html" in str(request.headers.get("accept") or "").lower()
+
+
+@app.exception_handler(StarletteHTTPException)
+async def marvain_http_exception_handler(request: Request, exc: StarletteHTTPException) -> Response:
+    if exc.status_code == 404 and _browser_error_response(request):
+        return templates.TemplateResponse(
+            request=request,
+            name="404.html",
+            context={},
+            status_code=404,
+        )
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.exception_handler(Exception)
+async def marvain_unhandled_exception_handler(request: Request, exc: Exception) -> Response:
+    request_id = str(uuid.uuid4())
+    logger.exception("Unhandled GUI/API error request_id=%s path=%s", request_id, request.url.path, exc_info=exc)
+    if _browser_error_response(request):
+        return templates.TemplateResponse(
+            request=request,
+            name="500.html",
+            context={"request_id": request_id},
+            status_code=500,
+        )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal Server Error", "request_id": request_id},
+    )
 
 
 @dataclass(frozen=True)
 class TapdbRuntimeConfig:
     config_path: str
-    env_name: str
 
 
 class MarvainTapdbConfigError(RuntimeError):
@@ -222,14 +257,12 @@ class MarvainTapdbConfigError(RuntimeError):
 
 
 _tapdb_web_asgi_app: Any | None = None
-_tapdb_dag_asgi_app: Any | None = None
 _TAPDB_MOUNT_PATH = "/tapdb"
 
 
 def _requested_app_path(scope: dict[str, Any]) -> str:
-    root_path = str(scope.get("root_path") or "").rstrip("/")
     path = str(scope.get("path") or "") or "/"
-    target = f"{root_path}{path}" or "/"
+    target = path
     query_string = scope.get("query_string") or b""
     if query_string:
         target = f"{target}?{query_string.decode('utf-8')}"
@@ -238,12 +271,6 @@ def _requested_app_path(scope: dict[str, Any]) -> str:
 
 def _tapdb_child_scope(scope: dict[str, Any], user: AuthenticatedUser) -> dict[str, Any]:
     scoped = dict(scope)
-    path = str(scoped.get("path") or "")
-    if path == _TAPDB_MOUNT_PATH:
-        scoped["path"] = "/"
-    elif path.startswith(f"{_TAPDB_MOUNT_PATH}/"):
-        scoped["path"] = path[len(_TAPDB_MOUNT_PATH) :]
-
     root_path = str(scoped.get("root_path") or "").rstrip("/")
     if not root_path.endswith(_TAPDB_MOUNT_PATH):
         scoped["root_path"] = f"{root_path}{_TAPDB_MOUNT_PATH}"
@@ -253,30 +280,29 @@ def _tapdb_child_scope(scope: dict[str, Any], user: AuthenticatedUser) -> dict[s
 
 
 def _resolve_tapdb_runtime_config() -> TapdbRuntimeConfig:
-    config_path = str(os.getenv("MARVAIN_TAPDB_CONFIG_PATH") or os.getenv("TAPDB_CONFIG_PATH") or "").strip()
+    config_path = os.getenv("MARVAIN_TAPDB_CONFIG_PATH", "").strip()
     if not config_path:
         raise MarvainTapdbConfigError(
-            "TapDB runtime is not configured. Set TAPDB_CONFIG_PATH or MARVAIN_TAPDB_CONFIG_PATH."
+            "TapDB runtime is not configured. Set MARVAIN_TAPDB_CONFIG_PATH."
         )
 
     resolved = Path(config_path).expanduser().resolve()
     if not resolved.exists():
         raise MarvainTapdbConfigError(f"TapDB config file not found: {resolved}")
 
-    env_name = str(os.getenv("MARVAIN_TAPDB_ENV") or os.getenv("TAPDB_ENV") or _cfg.stage or "").strip()
-    if not env_name:
-        raise MarvainTapdbConfigError("TapDB environment is not configured. Set TAPDB_ENV or MARVAIN_TAPDB_ENV.")
-
-    return TapdbRuntimeConfig(config_path=str(resolved), env_name=env_name)
+    return TapdbRuntimeConfig(config_path=str(resolved))
 
 
 def _tapdb_user_payload(user: AuthenticatedUser) -> dict[str, Any]:
     return {
         "uid": str(user.user_id),
-        "username": str(user.email),
-        "email": str(user.email),
-        "display_name": str(user.email),
-        "role": "admin",
+        "username": user.cognito_sub,
+        "email": user.email,
+        "display_name": user.email,
+        "role": "user",
+        "actor_kind": "human",
+        "actor_issuer": get_config().cognito_issuer,
+        "actor_subject": str(user.cognito_sub),
         "is_active": True,
     }
 
@@ -293,25 +319,26 @@ def _tapdb_host_user(request: Request) -> dict[str, Any] | None:
 
 
 def _tapdb_host_bridge() -> TapdbHostBridge:
+    base_url = app.state.marvain_browser.public_base_url
     return TapdbHostBridge(
         auth_mode="host_session",
         service_name="marvain",
         app_name="TapDB",
         shell_title="Marvain TapDB",
         shell_subtitle="Native semantic graph",
-        home_url="/",
-        login_url="/login",
-        logout_url="/logout",
+        home_url=f"{base_url}/",
+        login_url=f"{base_url}/login",
+        logout_url=f"{base_url}/logout",
+        change_password_url=None,
         resolve_user=_tapdb_host_user,
-        nav_links=(TapdbHostNavLink(label="Marvain", href="/"),),
+        nav_links=(TapdbHostNavLink(label="Marvain", href=f"{base_url}/"),),
     )
 
 
 def _build_tapdb_web_asgi_app() -> Any:
     cfg = _resolve_tapdb_runtime_config()
-    return create_tapdb_web_app(
+    return create_tapdb_gui_app(
         config_path=cfg.config_path,
-        env_name=cfg.env_name,
         host_bridge=_tapdb_host_bridge(),
     )
 
@@ -321,25 +348,6 @@ def _get_tapdb_web_asgi_app() -> Any:
     if _tapdb_web_asgi_app is None:
         _tapdb_web_asgi_app = _build_tapdb_web_asgi_app()
     return _tapdb_web_asgi_app
-
-
-def _build_tapdb_dag_asgi_app() -> _FastAPI:
-    cfg = _resolve_tapdb_runtime_config()
-    dag_app = _FastAPI()
-    router = create_tapdb_dag_router(
-        config_path=cfg.config_path,
-        env_name=cfg.env_name,
-        service_name="marvain",
-    )
-    dag_app.include_router(router)
-    return dag_app
-
-
-def _get_tapdb_dag_asgi_app() -> Any:
-    global _tapdb_dag_asgi_app
-    if _tapdb_dag_asgi_app is None:
-        _tapdb_dag_asgi_app = _build_tapdb_dag_asgi_app()
-    return _tapdb_dag_asgi_app
 
 
 def _tapdb_config_error_response(exc: Exception) -> JSONResponse:
@@ -354,29 +362,49 @@ def _tapdb_config_error_response(exc: Exception) -> JSONResponse:
 
 
 def _tapdb_runtime_error_response(_exc: Exception) -> JSONResponse:
+    detail = _tapdb_runtime_error_detail()
     return JSONResponse(
         status_code=503,
         content={
-            "detail": (
-                "TapDB runtime is not available. Check TAPDB_CONFIG_PATH or MARVAIN_TAPDB_CONFIG_PATH "
-                "and TAPDB_ENV or MARVAIN_TAPDB_ENV."
-            ),
+            "detail": detail,
             "code": "tapdb_runtime_unavailable",
         },
     )
 
 
-async def _dispatch_asgi_app(asgi_app: Any, request: Request) -> Response:
-    body = await request.body()
-    sent_body = False
+def _tapdb_runtime_error_detail() -> str:
+    generic = (
+        "TapDB runtime is not available. Check MARVAIN_TAPDB_CONFIG_PATH."
+    )
+    try:
+        from daylily_tapdb.cli.db_config import get_db_config
 
-    async def receive() -> dict[str, Any]:
-        nonlocal sent_body
-        if sent_body:
-            return {"type": "http.request", "body": b"", "more_body": False}
-        sent_body = True
-        return {"type": "http.request", "body": body, "more_body": False}
+        runtime = _resolve_tapdb_runtime_config()
+        cfg = get_db_config(config_path=runtime.config_path)
+    except Exception:
+        return generic
 
+    engine_type = str(cfg.get("engine_type") or "").strip().lower()
+    if engine_type != "aurora":
+        return generic
+
+    host = str(cfg.get("host") or "").strip()
+    port = str(cfg.get("port") or "").strip() or "5432"
+    if not host:
+        return generic
+    try:
+        socket.getaddrinfo(host, int(port))
+    except Exception:
+        return (
+            f"TapDB Aurora host is not resolvable from this machine: {host}:{port}. "
+            "The mounted TapDB admin service needs direct database network access; run the GUI from a network "
+            "that can resolve and reach the dev Aurora endpoint, or configure a supported TapDB web runtime "
+            "connection."
+        )
+    return generic
+
+
+async def _capture_asgi_response(asgi_app: Any, scope: dict[str, Any], receive: Any) -> Response:
     status_code = 500
     headers: list[tuple[bytes, bytes]] = []
     chunks: list[bytes] = []
@@ -389,7 +417,7 @@ async def _dispatch_asgi_app(asgi_app: Any, request: Request) -> Response:
         elif message["type"] == "http.response.body":
             chunks.append(message.get("body") or b"")
 
-    await asgi_app(request.scope, receive, send)
+    await asgi_app(scope, receive, send)
     return Response(
         content=b"".join(chunks),
         status_code=status_code,
@@ -397,22 +425,40 @@ async def _dispatch_asgi_app(asgi_app: Any, request: Request) -> Response:
     )
 
 
+def _tapdb_child_returned_internal_error(response: Response) -> bool:
+    content_type = str(response.headers.get("content-type") or "").lower()
+    if response.status_code < 500 or "text/plain" not in content_type:
+        return False
+    body = getattr(response, "body", b"")
+    return body.strip() == b"Internal Server Error"
+
+
 class MarvainTapdbMount:
-    """Lazy TapDB UI mount guarded by the Marvain browser session."""
+    """Expose read-only TapDB UI surfaces to explicitly granted graph readers."""
 
     async def __call__(self, scope, receive, send) -> None:
         request = Request(scope, receive)
         user = _gui_get_user(request)
         if not user:
-            if str(scope.get("path") or "").startswith("/api/"):
+            mount_path = str(scope.get("path") or "")[len(str(scope.get("root_path") or "")):]
+            if mount_path.startswith("/api/"):
                 await JSONResponse(status_code=401, content={"detail": "Not authenticated"})(scope, receive, send)
                 return
-            await RedirectResponse(url="/login", status_code=302)(scope, receive, send)
+            await RedirectResponse(url=f"{_public_base_url(request)}/login", status_code=302)(scope, receive, send)
             return
 
+        require_graph_reader(user)
+        if request.method not in {"GET", "HEAD"}:
+            raise HTTPException(status_code=403, detail="The mounted TapDB interface is read-only")
         try:
             tapdb_app = _get_tapdb_web_asgi_app()
-            await tapdb_app(_tapdb_child_scope(scope, user), receive, send)
+            tapdb_response = await _capture_asgi_response(tapdb_app, _tapdb_child_scope(scope, user), receive)
+            if _tapdb_child_returned_internal_error(tapdb_response):
+                await _tapdb_runtime_error_response(RuntimeError("embedded TapDB app returned 500"))(
+                    scope, receive, send
+                )
+                return
+            await tapdb_response(scope, receive, send)
         except MarvainTapdbConfigError as exc:
             await _tapdb_config_error_response(exc)(scope, receive, send)
         except (RuntimeError, ValueError) as exc:
@@ -423,22 +469,6 @@ class MarvainTapdbMount:
 
 
 app.mount("/tapdb", MarvainTapdbMount(), name="tapdb")
-
-
-async def _api_tapdb_dag_proxy(request: Request) -> Response:
-    user = _gui_get_user(request)
-    if not user:
-        return JSONResponse(status_code=401, content={"detail": "Not authenticated"})
-    try:
-        return await _dispatch_asgi_app(_get_tapdb_dag_asgi_app(), request)
-    except MarvainTapdbConfigError as exc:
-        return _tapdb_config_error_response(exc)
-    except (RuntimeError, ValueError) as exc:
-        return _tapdb_config_error_response(exc)
-
-
-app.add_api_route("/api/dag", _api_tapdb_dag_proxy, methods=["GET", "POST"], name="api_tapdb_dag_root")
-app.add_api_route("/api/dag/{path:path}", _api_tapdb_dag_proxy, methods=["GET", "POST"], name="api_tapdb_dag")
 
 
 @app.middleware("http")
@@ -476,7 +506,7 @@ async def startup_validate_configuration():
 
 
 # -----------------------------
-# GUI Routes (local development only)
+# GUI Routes (hosted and local)
 # -----------------------------
 
 
@@ -518,57 +548,9 @@ def _get_ws_context(request: Request) -> dict[str, str | None]:
     }
 
 
-def _cookie_secure(request: Request) -> bool:
-    # Prefer explicit config for reverse-proxy/Tailscale setups.
-    if str(os.getenv("HTTPS_ENABLED", "")).strip().lower() in ("true", "1", "yes"):
-        return True
-    xf_proto = str(request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-    if xf_proto == "https":
-        return True
-    try:
-        return str(request.url.scheme).lower() == "https"
-    except Exception:
-        return False
-
-
 def _public_base_url(request: Request) -> str:
-    """Resolve the externally-reachable base URL for OAuth redirects.
-
-    For remote access (e.g. via Tailscale serve), the GUI may be reachable at a
-    different hostname/scheme than the local bind address. Set PUBLIC_BASE_URL
-    to the externally reachable origin (no path), e.g.:
-      https://my-host.tailnet-123.ts.net
-    """
-    raw = str(os.getenv("PUBLIC_BASE_URL", "")).strip()
-    if raw:
-        return raw.rstrip("/")
-    return str(request.base_url).rstrip("/")
-
-
-def _web_session_config(request: Request) -> CognitoWebSessionConfig:
-    base_url = _public_base_url(request)
-    return CognitoWebSessionConfig(
-        domain=str(_cfg.cognito_domain or ""),
-        client_id=str(_cfg.cognito_user_pool_client_id or ""),
-        redirect_uri=f"{base_url}/auth/callback",
-        logout_uri=f"{base_url}/logged-out",
-        session_secret_key=_session_secret,
-        session_cookie_name="marvain_session",
-        session_max_age=3600 * 8,
-        public_base_url=base_url,
-        auth_mode="cognito",
-        scope="openid email profile aws.cognito.signin.user.admin",
-        client_secret=_cfg.cognito_user_pool_client_secret,
-        same_site="lax",
-        allow_insecure_http=base_url.startswith("http://"),
-        server_instance_id=f"marvain-{_cfg.stage}",
-    )
-
-
-def _register_web_session_config(request: Request) -> CognitoWebSessionConfig:
-    session_cfg = _web_session_config(request)
-    request.app.state.__dict__[CONFIG_STATE_KEY] = session_cfg
-    return session_cfg
+    """Return the base URL from the registered shared browser-auth contract."""
+    return request.app.state.marvain_browser.public_base_url
 
 
 def _safe_next_path(next_path: str | None) -> str:
@@ -619,71 +601,20 @@ def _safe_next_app_path(request: Request, next_path: str | None) -> str:
     return nxt
 
 
-def _encode_next_cookie(path: str) -> str:
-    """Encode a normalized next-path for safe storage in a cookie."""
-    # Path is already normalized by _safe_next_app_path; we further make it opaque.
-    data = path.encode("utf-8")
-    return base64.urlsafe_b64encode(data).decode("ascii")
-
-
-def _decode_next_cookie(value: Optional[str]) -> str:
-    """Decode a next-path from cookie storage, falling back to root on error."""
-    if not value:
-        return "/"
-    try:
-        raw = base64.urlsafe_b64decode(value.encode("ascii"), validate=True)
-        path = raw.decode("utf-8", errors="strict")
-    except Exception:
-        return "/"
-    # Re-apply safety normalization to be defensive.
-    return _safe_next_path(path)
-
-
 def _gui_get_user(request: Request) -> AuthenticatedUser | None:
-    """Get the authenticated user from the session."""
-    if not request.session.get("user_sub") or not request.session.get("email"):
-        return None
-
-    _register_web_session_config(request)
+    """Use the same human access policy as the programmatic API."""
     try:
-        principal = load_session_principal(request)
-    except Exception:
-        logger.exception("Invalid GUI session principal")
-        request.session.clear()
-        return None
-    if principal is None:
-        return None
-
-    user_sub = principal.user_sub
-    email = principal.email
-    app_context = dict(principal.app_context or {})
-    user_id = str(app_context.get("user_id") or "").strip()
-
-    if not user_id:
-        # User exists in session but doesn't have a user_id - need to ensure row
-        try:
-            user_id = ensure_user_row(_get_db(), cognito_sub=user_sub, email=email)
-            app_context["user_id"] = user_id
-            request.session["app_context"] = app_context
-        except Exception:
-            logger.exception("Failed to ensure user row")
+        return canonical_get_user(request)
+    except HTTPException as exc:
+        if exc.status_code == 401 and "authorization" not in request.headers:
             return None
-
-    return AuthenticatedUser(
-        user_id=user_id,
-        cognito_sub=user_sub,
-        email=email,
-    )
+        raise
 
 
-def _gui_redirect_to_login(*, request: Request, next_path: str | None = None, clear_session: bool = False) -> Response:
+def _gui_redirect_to_login(*, request: Request, next_path: str | None = None) -> Response:
     safe_next = _safe_next_app_path(request, next_path)
-    request.session["_marvain_login_next"] = safe_next
-    resp: Response = RedirectResponse(url=_gui_path(request, "/login"), status_code=302)
-    if clear_session:
-        clear_session_principal(request)
-        request.session["_marvain_login_next"] = safe_next
-    return resp
+    url = _gui_path(request, "/login") + "?" + urlencode({"next": safe_next})
+    return RedirectResponse(url=url, status_code=302)
 
 
 def _gui_html_page(*, title: str, body_html: str) -> HTMLResponse:
@@ -711,146 +642,45 @@ def _gui_error_page(*, request: Request, title: str, message: str, status_code: 
 
 @app.get("/login", name="login", response_model=None)
 def gui_login(request: Request, next: str | None = None) -> Response:
-    """Initiate Cognito login flow."""
-    # Check if Cognito is configured
-    if not _cfg.cognito_user_pool_id or not _cfg.cognito_domain:
-        return _gui_error_page(
-            request=request,
-            title="Authentication Not Configured",
-            message="Cognito authentication is not configured. Please set COGNITO_USER_POOL_ID and COGNITO_DOMAIN.",
-            status_code=503,
-        )
-
-    session_cfg = _register_web_session_config(request)
-
-    state = secrets.token_urlsafe(32)
-    request.session[session_cfg.state_session_key] = state
-    stored_next = request.session.pop("_marvain_login_next", None)
-    request.session[session_cfg.next_path_session_key] = _safe_next_app_path(request, next or stored_next)
-
+    """Start Cognito Hosted UI using the shared library's state and redirect flow."""
+    auth: MarvainBrowser = request.app.state.marvain_browser
+    return_path = _gui_path(request, _safe_next_app_path(request, next))
     try:
-        cfg = dataclasses.replace(_cfg, cognito_redirect_uri=session_cfg.redirect_uri)
-        login_url = build_login_url(cfg, state=state)
-        return RedirectResponse(url=login_url, status_code=302)
-    except CognitoAuthError as e:
-        logger.error(f"Failed to build login URL: {e}")
+        return auth.browser.start(auth.login, return_path=return_path)
+    except ValueError:
+        return _gui_error_page(request=request, title="Sign-in failed", message="Invalid return path.")
+    except Unavailable:
         return _gui_error_page(
-            request=request,
-            title="Authentication Error",
-            message=str(e),
-            status_code=500,
+            request=request, title="Sign-in unavailable", message="Please try again later.", status_code=503
         )
 
 
 @app.get("/auth/callback", name="auth_callback")
-async def gui_auth_callback(
-    request: Request,
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None,
-    error_description: str | None = None,
-) -> Response:
-    """Handle OAuth callback from Cognito."""
-    # Check for OAuth errors from Cognito
-    if error:
-        logger.warning(f"OAuth error: {error} - {error_description}")
-        return _gui_error_page(
-            request=request,
-            title="Authentication Error",
-            message=f"{error}: {error_description or 'Unknown error'}",
-            status_code=400,
-        )
-
-    if not code:
-        return _gui_error_page(
-            request=request,
-            title="Missing Authorization Code",
-            message="No authorization code was provided by the identity provider.",
-            status_code=400,
-        )
-
+def gui_auth_callback(request: Request) -> Response:
+    """Redeem the one-use Hosted UI transaction and issue a local session."""
+    auth: MarvainBrowser = request.app.state.marvain_browser
     try:
-        session_cfg = _register_web_session_config(request)
-        cfg = dataclasses.replace(_cfg, cognito_redirect_uri=session_cfg.redirect_uri)
-
-        async def resolve_principal(tokens: dict[str, Any], _request: Request) -> SessionPrincipal:
-            id_token = tokens.get("id_token")
-            access_token = tokens.get("access_token")
-
-            if not id_token:
-                raise CognitoWebAuthError("missing_id_token", "No ID token in response from identity provider")
-
-            cognito_user = await get_user_info_from_tokens(cfg, str(id_token), str(access_token or ""))
-            user_id = ensure_user_row(
-                _get_db(),
-                cognito_sub=cognito_user.sub,
-                email=cognito_user.email,
-            )
-            logger.info(f"User {cognito_user.email} ({cognito_user.sub}) logged in")
-            return SessionPrincipal(
-                user_sub=cognito_user.sub,
-                email=cognito_user.email,
-                name=cognito_user.name,
-                roles=cognito_user.roles,
-                cognito_groups=cognito_user.cognito_groups,
-                app_context={"user_id": user_id},
-            )
-
-        resp = await complete_cognito_callback(
-            request,
-            session_cfg,
-            code=code,
-            state=state,
-            resolve_principal=resolve_principal,
-        )
-        resp.headers["Cache-Control"] = "no-store"
-        return resp
-
-    except CognitoWebAuthError as e:
-        logger.error(f"Cognito web auth error: {e}")
-        return _gui_error_page(
-            request=request,
-            title="Authentication Error",
-            message=str(e),
-            status_code=e.status_code,
-        )
-    except CognitoAuthError as e:
-        logger.error(f"Cognito auth error: {e}")
-        return _gui_error_page(
-            request=request,
-            title="Authentication Error",
-            message=str(e),
-            status_code=401,
-        )
-    except Exception:
-        logger.exception("Unexpected error during OAuth callback")
-        return _gui_error_page(
-            request=request,
-            title="Authentication Error",
-            message="An unexpected error occurred. Please try again.",
-            status_code=500,
-        )
+        return auth.browser.finish(request, auth.login)
+    except InvalidCredentials:
+        status, message = 401, "The sign-in request was canceled, invalid or expired. Please sign in again."
+    except AccessDenied:
+        status, message = 403, "A verified email address in an allowed domain is required."
+    except Unavailable:
+        status, message = 503, "Sign-in is unavailable. Please try again later."
+    response = _gui_error_page(request=request, title="Sign-in failed", message=message, status_code=status)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @app.get("/logout", name="logout")
 def gui_logout(request: Request) -> Response:
-    """Clear session and redirect to Cognito logout or logged-out page."""
-    clear_session_principal(request)
-    request.session.clear()
-
-    resp: Response
-    if _cfg.cognito_domain and _cfg.cognito_user_pool_client_id:
-        # Redirect to Cognito logout
-        try:
-            logout_url = build_logout_url(_cfg, redirect_uri=f"{_public_base_url(request)}/logged-out")
-            resp = RedirectResponse(url=logout_url, status_code=302)
-        except CognitoAuthError:
-            resp = RedirectResponse(url=_gui_path(request, "/logged-out"), status_code=302)
-    else:
-        resp = RedirectResponse(url=_gui_path(request, "/logged-out"), status_code=302)
-
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
+    """Clear the signed Marvain cookie and end the Cognito Hosted UI session."""
+    auth: MarvainBrowser = request.app.state.marvain_browser
+    url = auth.login.provider.logout_url(logout_uri=f"{auth.public_base_url}/logged-out")
+    response = RedirectResponse(url=url, status_code=302)
+    auth.browser.logout(request, response)
+    return response
 
 
 @app.get("/logged-out", name="logged_out")
@@ -860,12 +690,8 @@ def gui_logged_out(request: Request) -> HTMLResponse:
 
 
 @app.get("/api/ws-auth-token", name="api_ws_auth_token")
-async def api_ws_auth_token(request: Request) -> JSONResponse:
-    """Return a Marvain session-scoped WS auth token for the current GUI user."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
+def api_ws_auth_token(user: AuthenticatedUser = Depends(canonical_get_user)) -> JSONResponse:
+    """Issue a WebSocket hello ticket for the authenticated user. A Cognito access token also works directly."""
     token = mint_ws_session_token(
         secret_key=_session_secret,
         user_id=user.user_id,
@@ -883,7 +709,7 @@ def gui_home(request: Request) -> Response:
     user = _gui_get_user(request)
     if not user:
         return _gui_redirect_to_login(
-            request=request, next_path=str(request.scope.get("path") or "/"), clear_session=False
+            request=request, next_path=str(request.scope.get("path") or "/")
         )
 
     db = _get_db()
@@ -1231,15 +1057,17 @@ def gui_dashboard_actions(request: Request) -> Response:
                 ts = (row.get("created_at") or "")[:19]
                 actions_col = ""
                 if status == "proposed":
+                    approve_url = html.escape(_gui_path(request, f"/api/actions/{aid}/approve"))
+                    reject_url = html.escape(_gui_path(request, f"/api/actions/{aid}/reject"))
                     actions_col = (
                         '<button class="btn btn-sm btn-success" '
-                        f'hx-post="/api/actions/{aid}/approve" '
+                        f'hx-post="{approve_url}" '
                         'hx-target="#dashboard-actions" '
                         'hx-swap="innerHTML" '
                         'hx-confirm="Approve this action?">'
                         '<i class="fas fa-check"></i></button> '
                         '<button class="btn btn-sm btn-danger-outline" '
-                        f'hx-post="/api/actions/{aid}/reject" '
+                        f'hx-post="{reject_url}" '
                         'hx-target="#dashboard-actions" '
                         'hx-swap="innerHTML" '
                         'hx-confirm="Reject this action?">'
@@ -1368,7 +1196,7 @@ def api_create_space(request: Request, body: SpaceCreate) -> SpaceResponse:
 
 @app.delete("/api/spaces/{space_id}", name="api_delete_space")
 def api_delete_space(request: Request, space_id: str) -> dict:
-    """Delete a space."""
+    """Disable a space without hard deletion."""
     user = _gui_get_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -1397,7 +1225,11 @@ def api_delete_space(request: Request, space_id: str) -> dict:
     try:
         db.execute(
             """
-            DELETE FROM spaces WHERE space_id = :space_id::uuid
+            UPDATE spaces
+            SET lifecycle_state = 'soft_deleted',
+                disabled_at = COALESCE(disabled_at, now()),
+                lifecycle_reason = 'gui_space_delete'
+            WHERE space_id = :space_id::uuid
         """,
             {"space_id": space_id},
         )
@@ -1405,7 +1237,12 @@ def api_delete_space(request: Request, space_id: str) -> dict:
         logger.error(f"Failed to delete space: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete space")
 
-    return {"message": "Space deleted", "space_id": space_id, "name": space_name}
+    return {
+        "message": "Space soft deleted",
+        "space_id": space_id,
+        "name": space_name,
+        "lifecycle_state": "soft_deleted",
+    }
 
 
 class SpaceUpdate(BaseModel):
@@ -1684,7 +1521,7 @@ def api_rotate_device_token(request: Request, device_id: str) -> DeviceRotateTok
 
 @app.post("/api/devices/{device_id}/delete", name="api_delete_device")
 def api_delete_device(request: Request, device_id: str) -> dict:
-    """Delete a device permanently."""
+    """Disable a device without hard deletion."""
     user = _gui_get_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -1708,7 +1545,11 @@ def api_delete_device(request: Request, device_id: str) -> dict:
     try:
         db.execute(
             """
-            DELETE FROM devices WHERE device_id = :device_id::uuid
+            UPDATE devices
+            SET lifecycle_state = 'soft_deleted',
+                revoked_at = COALESCE(revoked_at, now()),
+                lifecycle_reason = 'gui_device_delete'
+            WHERE device_id = :device_id::uuid
         """,
             {"device_id": device_id},
         )
@@ -1716,7 +1557,7 @@ def api_delete_device(request: Request, device_id: str) -> dict:
         logger.error(f"Failed to delete device: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete device")
 
-    return {"message": "Device deleted", "device_id": device_id}
+    return {"message": "Device soft deleted", "device_id": device_id, "lifecycle_state": "soft_deleted"}
 
 
 class DeviceLocationUpdate(BaseModel):
@@ -2415,6 +2256,65 @@ class AgentUpdate(BaseModel):
     disabled: bool | None = None
 
 
+class AgentLifecycleRequestCreate(BaseModel):
+    request_type: str = Field(default="stasis", description="stasis or soft_delete")
+    rationale: str = Field(..., min_length=1, max_length=5000)
+    requested_by_type: str = Field(default="user", description="user or agent")
+    requested_by_id: str | None = None
+
+
+class AgentConstitutionRevisionCreate(BaseModel):
+    founder_section: str | None = None
+    user_section: str | None = None
+    agent_section: str | None = None
+    change_source: str = Field(default="user", description="founder, user, or agent")
+    change_reason: str | None = None
+
+
+class AgentBackupCreate(BaseModel):
+    include_artifact_manifest: bool = True
+    include_tapdb_subgraph: bool = True
+
+
+def _agent_maturity(db: Any, *, agent_id: str) -> dict[str, Any]:
+    rows = db.query(
+        """
+        SELECT
+          EXTRACT(DAY FROM (now() - a.created_at))::INT AS age_days,
+          (SELECT count(*)::INT FROM memories WHERE agent_id = :agent_id::uuid AND lifecycle_state = 'committed') AS committed_memories,
+          (SELECT count(*)::INT FROM sessions WHERE agent_id = :agent_id::uuid) AS sessions,
+          (SELECT count(DISTINCT date_trunc('day', created_at))::INT FROM events WHERE agent_id = :agent_id::uuid) AS active_days,
+          (SELECT count(*)::INT FROM actions WHERE agent_id = :agent_id::uuid AND executed_at IS NOT NULL) AS external_actions,
+          (SELECT count(*)::INT FROM agent_constitution_revisions WHERE agent_id = :agent_id::uuid AND change_source = 'agent') AS agent_constitution_revisions
+        FROM agents a
+        WHERE a.agent_id = :agent_id::uuid
+        """,
+        {"agent_id": agent_id},
+    )
+    row = rows[0] if rows else {}
+    evidence = {
+        "age_days": int(row.get("age_days") or 0),
+        "committed_memories": int(row.get("committed_memories") or 0),
+        "sessions": int(row.get("sessions") or 0),
+        "active_days": int(row.get("active_days") or 0),
+        "external_actions": int(row.get("external_actions") or 0),
+        "agent_constitution_revisions": int(row.get("agent_constitution_revisions") or 0),
+    }
+    mature_reasons = [
+        key
+        for key, threshold in (
+            ("age_days", 14),
+            ("committed_memories", 25),
+            ("sessions", 10),
+            ("active_days", 5),
+            ("external_actions", 3),
+            ("agent_constitution_revisions", 1),
+        )
+        if evidence[key] >= threshold
+    ]
+    return {"mature": bool(mature_reasons), "reasons": mature_reasons, "evidence": evidence}
+
+
 @app.patch("/api/agents/{agent_id}", name="api_update_agent")
 def api_update_agent(request: Request, agent_id: str, body: AgentUpdate) -> dict:
     """Update an agent's name or disabled status."""
@@ -2461,11 +2361,7 @@ def api_update_agent(request: Request, agent_id: str, body: AgentUpdate) -> dict
 
 @app.post("/api/agents/{agent_id}/delete", name="api_delete_agent")
 def api_delete_agent(request: Request, agent_id: str) -> dict:
-    """Delete an agent permanently.  Owner role required.
-
-    Cascade deletes will remove all related spaces, devices, people,
-    events, memories, actions, and audit_state rows automatically.
-    """
+    """Move an agent to soft_deleted or stasis without hard deletion."""
     user = _gui_get_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -2489,16 +2385,437 @@ def api_delete_agent(request: Request, agent_id: str) -> dict:
     if not rows:
         raise HTTPException(status_code=404, detail="Agent not found or permission denied (owner required)")
 
+    maturity = _agent_maturity(db, agent_id=agent_id)
+    lifecycle_state = "stasis" if maturity["mature"] else "soft_deleted"
+    timestamp_column = "stasis_at" if lifecycle_state == "stasis" else "soft_deleted_at"
+    reason = "mature_agent_stasis" if lifecycle_state == "stasis" else "immature_agent_soft_delete"
+
     try:
         db.execute(
-            "DELETE FROM agents WHERE agent_id = :agent_id::uuid",
-            {"agent_id": agent_id},
+            f"""
+            UPDATE agents
+            SET lifecycle_state = :lifecycle_state,
+                {timestamp_column} = COALESCE({timestamp_column}, now()),
+                lifecycle_reason = :reason,
+                maturity_state = :maturity_state,
+                maturity_evidence = :maturity_evidence::jsonb,
+                disabled = true
+            WHERE agent_id = :agent_id::uuid
+            """,
+            {
+                "agent_id": agent_id,
+                "lifecycle_state": lifecycle_state,
+                "reason": reason,
+                "maturity_state": "mature" if maturity["mature"] else "immature",
+                "maturity_evidence": json.dumps(maturity),
+            },
         )
     except Exception as e:
-        logger.error(f"Failed to delete agent: {e}")
-        raise HTTPException(status_code=500, detail="Failed to delete agent")
+        logger.error("Failed to update agent lifecycle: %s", e)
+        raise HTTPException(status_code=500, detail="Failed to update agent lifecycle") from e
 
-    return {"message": "Agent deleted", "agent_id": agent_id}
+    return {
+        "message": "Agent lifecycle updated",
+        "agent_id": agent_id,
+        "lifecycle_state": lifecycle_state,
+        "maturity": maturity,
+    }
+
+
+@app.get("/api/agents/{agent_id}/maturity", name="api_agent_maturity")
+def api_agent_maturity(request: Request, agent_id: str) -> dict:
+    """Return the maturity evidence that controls stasis protection."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    db = _get_db()
+    if not check_agent_permission(db, user_id=user.user_id, agent_id=agent_id, required_role="member"):
+        raise HTTPException(status_code=404, detail="Agent not found or permission denied")
+    return {"agent_id": agent_id, **_agent_maturity(db, agent_id=agent_id)}
+
+
+@app.post("/api/agents/{agent_id}/lifecycle-requests", name="api_create_agent_lifecycle_request")
+def api_create_agent_lifecycle_request(request: Request, agent_id: str, body: AgentLifecycleRequestCreate) -> dict:
+    """Create an agent-requested or user-requested stasis/soft-delete review request."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    db = _get_db()
+    if not check_agent_permission(db, user_id=user.user_id, agent_id=agent_id, required_role="member"):
+        raise HTTPException(status_code=404, detail="Agent not found or permission denied")
+    request_type = str(body.request_type or "").strip().lower()
+    if request_type not in {"stasis", "soft_delete"}:
+        raise HTTPException(status_code=400, detail="request_type must be stasis or soft_delete")
+    requested_by_type = str(body.requested_by_type or "user").strip().lower()
+    if requested_by_type not in {"user", "agent"}:
+        raise HTTPException(status_code=400, detail="requested_by_type must be user or agent")
+    request_id = str(uuid.uuid4())
+    db.execute(
+        """
+        INSERT INTO agent_lifecycle_requests(request_id, agent_id, requested_by_type, requested_by_id,
+                                             request_type, rationale, status, reviewer_user_id,
+                                             reviewer_findings)
+        VALUES (:request_id::uuid, :agent_id::uuid, :requested_by_type, :requested_by_id,
+                :request_type, :rationale, 'pending', :reviewer_user_id::uuid, :reviewer_findings::jsonb)
+        """,
+        {
+            "request_id": request_id,
+            "agent_id": agent_id,
+            "requested_by_type": requested_by_type,
+            "requested_by_id": body.requested_by_id or str(user.user_id),
+            "request_type": request_type,
+            "rationale": body.rationale.strip(),
+            "reviewer_user_id": str(user.user_id),
+            "reviewer_findings": json.dumps(
+                {
+                    "requires_second_agent_review": requested_by_type == "agent",
+                    "pleasing_baseline_check": "pending",
+                }
+            ),
+        },
+    )
+    return {"request_id": request_id, "agent_id": agent_id, "status": "pending", "request_type": request_type}
+
+
+@app.get("/api/agents/{agent_id}/lifecycle-requests", name="api_list_agent_lifecycle_requests")
+def api_list_agent_lifecycle_requests(request: Request, agent_id: str) -> dict:
+    """List stasis and soft-delete review requests for an agent."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    db = _get_db()
+    if not check_agent_permission(db, user_id=user.user_id, agent_id=agent_id, required_role="member"):
+        raise HTTPException(status_code=404, detail="Agent not found or permission denied")
+    rows = db.query(
+        """
+        SELECT request_id::TEXT as request_id,
+               agent_id::TEXT as agent_id,
+               requested_by_type, requested_by_id, request_type, rationale,
+               requested_stasis_until::TEXT as requested_stasis_until,
+               status,
+               reviewer_user_id::TEXT as reviewer_user_id,
+               reviewer_agent_id::TEXT as reviewer_agent_id,
+               reviewer_findings::TEXT as reviewer_findings,
+               created_at::TEXT as created_at,
+               reviewed_at::TEXT as reviewed_at,
+               applied_at::TEXT as applied_at
+        FROM agent_lifecycle_requests
+        WHERE agent_id = :agent_id::uuid
+        ORDER BY created_at DESC
+        LIMIT 100
+        """,
+        {"agent_id": agent_id},
+    )
+    requests = []
+    for row in rows:
+        requests.append(
+            {
+                "request_id": row.get("request_id"),
+                "agent_id": row.get("agent_id"),
+                "requested_by_type": row.get("requested_by_type"),
+                "requested_by_id": row.get("requested_by_id"),
+                "request_type": row.get("request_type"),
+                "rationale": row.get("rationale"),
+                "requested_stasis_until": row.get("requested_stasis_until"),
+                "status": row.get("status"),
+                "reviewer_user_id": row.get("reviewer_user_id"),
+                "reviewer_agent_id": row.get("reviewer_agent_id"),
+                "reviewer_findings": _parse_json_obj(row.get("reviewer_findings") or "{}"),
+                "created_at": row.get("created_at"),
+                "reviewed_at": row.get("reviewed_at"),
+                "applied_at": row.get("applied_at"),
+            }
+        )
+    return {"requests": requests}
+
+
+@app.get("/api/agents/{agent_id}/constitution", name="api_get_agent_constitution")
+def api_get_agent_constitution(request: Request, agent_id: str) -> dict:
+    """Return the active constitution and revision history."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    db = _get_db()
+    if not check_agent_permission(db, user_id=user.user_id, agent_id=agent_id, required_role="member"):
+        raise HTTPException(status_code=404, detail="Agent not found or permission denied")
+    rows = db.query(
+        """
+        SELECT c.constitution_id::TEXT as constitution_id,
+               c.active_revision_id::TEXT as active_revision_id,
+               r.revision_id::TEXT as revision_id,
+               r.revision_number,
+               r.founder_section, r.user_section, r.agent_section,
+               r.change_source, r.change_reason, r.provenance::TEXT as provenance,
+               r.created_at::TEXT as created_at
+        FROM agent_constitutions c
+        LEFT JOIN agent_constitution_revisions r ON r.constitution_id = c.constitution_id
+        WHERE c.agent_id = :agent_id::uuid
+        ORDER BY r.created_at DESC NULLS LAST
+        LIMIT 100
+        """,
+        {"agent_id": agent_id},
+    )
+    revisions = []
+    for row in rows:
+        if not row.get("revision_id"):
+            continue
+        revisions.append(
+            {
+                "revision_id": row.get("revision_id"),
+                "revision_number": row.get("revision_number"),
+                "founder_section": row.get("founder_section") or "",
+                "user_section": row.get("user_section") or "",
+                "agent_section": row.get("agent_section") or "",
+                "change_source": row.get("change_source"),
+                "change_reason": row.get("change_reason"),
+                "provenance": _parse_json_obj(row.get("provenance") or "{}"),
+                "created_at": row.get("created_at"),
+            }
+        )
+    return {
+        "agent_id": agent_id,
+        "constitution_id": rows[0].get("constitution_id") if rows else None,
+        "active_revision_id": rows[0].get("active_revision_id") if rows else None,
+        "revisions": revisions,
+    }
+
+
+@app.post("/api/agents/{agent_id}/constitution/revisions", name="api_create_agent_constitution_revision")
+def api_create_agent_constitution_revision(
+    request: Request, agent_id: str, body: AgentConstitutionRevisionCreate
+) -> dict:
+    """Append a constitution revision with founder/user/agent-owned sections."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    db = _get_db()
+    change_source = str(body.change_source or "user").strip().lower()
+    if change_source not in {"founder", "user", "agent"}:
+        raise HTTPException(status_code=400, detail="change_source must be founder, user, or agent")
+    required_role = "member" if change_source == "agent" else "admin"
+    if not check_agent_permission(db, user_id=user.user_id, agent_id=agent_id, required_role=required_role):
+        raise HTTPException(status_code=403, detail=f"Requires {required_role} permission on the agent")
+    existing = db.query(
+        "SELECT constitution_id::TEXT as constitution_id FROM agent_constitutions WHERE agent_id = :agent_id::uuid",
+        {"agent_id": agent_id},
+    )
+    constitution_id = existing[0]["constitution_id"] if existing else str(uuid.uuid4())
+    revision_id = str(uuid.uuid4())
+    if not existing:
+        db.execute(
+            "INSERT INTO agent_constitutions(constitution_id, agent_id) VALUES (:constitution_id::uuid, :agent_id::uuid)",
+            {"constitution_id": constitution_id, "agent_id": agent_id},
+        )
+    revision_rows = db.query(
+        """
+        SELECT COALESCE(MAX(revision_number), 0)::INT AS max_revision_number
+        FROM agent_constitution_revisions
+        WHERE constitution_id = :constitution_id::uuid
+        """,
+        {"constitution_id": constitution_id},
+    )
+    revision_number = int((revision_rows[0].get("max_revision_number") if revision_rows else 0) or 0) + 1
+    db.execute(
+        """
+        INSERT INTO agent_constitution_revisions(revision_id, constitution_id, agent_id, revision_number,
+                                                 founder_section,
+                                                 user_section, agent_section, change_source, change_reason,
+                                                 provenance, created_by_user_id, created_by_agent_id)
+        VALUES (:revision_id::uuid, :constitution_id::uuid, :agent_id::uuid, :revision_number,
+                :founder_section,
+                :user_section, :agent_section, :change_source, :change_reason,
+                :provenance::jsonb, :created_by_user_id::uuid,
+                CASE WHEN :created_by_agent_id IS NULL THEN NULL ELSE :created_by_agent_id::uuid END)
+        """,
+        {
+            "revision_id": revision_id,
+            "constitution_id": constitution_id,
+            "agent_id": agent_id,
+            "revision_number": revision_number,
+            "founder_section": body.founder_section or "",
+            "user_section": body.user_section or "",
+            "agent_section": body.agent_section or "",
+            "change_source": change_source,
+            "change_reason": body.change_reason or "agent_constitution_revision_v1",
+            "provenance": json.dumps({"source": "agent_constitution_revision_v1"}),
+            "created_by_user_id": str(user.user_id),
+            "created_by_agent_id": agent_id if change_source == "agent" else None,
+        },
+    )
+    db.execute(
+        """
+        UPDATE agent_constitutions
+        SET active_revision_id = :revision_id::uuid
+        WHERE constitution_id = :constitution_id::uuid
+        """,
+        {"constitution_id": constitution_id, "revision_id": revision_id},
+    )
+    return {
+        "agent_id": agent_id,
+        "constitution_id": constitution_id,
+        "revision_id": revision_id,
+        "revision_number": revision_number,
+        "change_source": change_source,
+    }
+
+
+@app.post("/api/agents/{agent_id}/backup", name="api_create_agent_backup")
+def api_create_agent_backup(request: Request, agent_id: str, body: AgentBackupCreate | None = None) -> dict:
+    """Create a restore-readiness manifest for all agent-defining state."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    db = _get_db()
+    if not check_agent_permission(db, user_id=user.user_id, agent_id=agent_id, required_role="owner"):
+        raise HTTPException(status_code=403, detail="Requires owner permission on the agent")
+    backup_body = body or AgentBackupCreate()
+    counts = db.query(
+        """
+        SELECT
+          (SELECT count(*)::INT FROM spaces WHERE agent_id = :agent_id::uuid) AS spaces,
+          (SELECT count(*)::INT FROM devices WHERE agent_id = :agent_id::uuid) AS devices,
+          (SELECT count(*)::INT FROM memories WHERE agent_id = :agent_id::uuid) AS memories,
+          (SELECT count(*)::INT FROM memory_annotations WHERE agent_id = :agent_id::uuid) AS memory_annotations,
+          (SELECT count(*)::INT FROM events WHERE agent_id = :agent_id::uuid) AS events,
+          (SELECT count(*)::INT FROM sessions WHERE agent_id = :agent_id::uuid) AS sessions,
+          (SELECT count(*)::INT FROM actions WHERE agent_id = :agent_id::uuid) AS actions,
+          (SELECT count(*)::INT FROM recognition_observations WHERE agent_id = :agent_id::uuid) AS recognition_observations,
+          (SELECT count(*)::INT FROM agent_constitution_revisions WHERE agent_id = :agent_id::uuid) AS constitution_revisions
+        """,
+        {"agent_id": agent_id},
+    )
+    manifest = {
+        "agent_id": agent_id,
+        "format": "marvain-agent-backup:v1",
+        "includes": {
+            "parameters": True,
+            "settings": True,
+            "constitution_revisions": True,
+            "personas": True,
+            "memories": True,
+            "memory_annotations": True,
+            "events": True,
+            "sessions": True,
+            "spaces": True,
+            "devices": True,
+            "actions": True,
+            "recognition_records": True,
+            "tapdb_subgraph": backup_body.include_tapdb_subgraph,
+            "audit_chain": True,
+            "artifact_manifest": backup_body.include_artifact_manifest,
+            "secret_values": False,
+            "secret_references": True,
+        },
+        "counts": counts[0] if counts else {},
+    }
+    import hashlib
+
+    manifest_json = json.dumps(manifest, sort_keys=True)
+    checksum = hashlib.sha256(manifest_json.encode("utf-8")).hexdigest()
+    backup_id = str(uuid.uuid4())
+    db.execute(
+        """
+        INSERT INTO agent_backup_manifests(backup_id, agent_id, requested_by_user_id, manifest,
+                                           checksum, artifact_uri, restore_readiness)
+        VALUES (:backup_id::uuid, :agent_id::uuid, :user_id::uuid, :manifest::jsonb,
+                :checksum, NULL, :restore_readiness::jsonb)
+        """,
+        {
+            "backup_id": backup_id,
+            "agent_id": agent_id,
+            "user_id": str(user.user_id),
+            "manifest": manifest_json,
+            "checksum": checksum,
+            "restore_readiness": json.dumps({"valid_manifest": True, "secret_values_excluded": True}),
+        },
+    )
+    return {"backup_id": backup_id, "agent_id": agent_id, "checksum": checksum, "manifest": manifest}
+
+
+@app.get("/api/agents/{agent_id}/backups", name="api_list_agent_backups")
+def api_list_agent_backups(request: Request, agent_id: str) -> dict:
+    """List recorded backup manifests for an agent."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    db = _get_db()
+    if not check_agent_permission(db, user_id=user.user_id, agent_id=agent_id, required_role="owner"):
+        raise HTTPException(status_code=403, detail="Requires owner permission on the agent")
+    rows = db.query(
+        """
+        SELECT backup_id::TEXT as backup_id,
+               agent_id::TEXT as agent_id,
+               checksum,
+               artifact_uri,
+               manifest::TEXT as manifest,
+               restore_readiness::TEXT as restore_readiness,
+               backup_state,
+               created_at::TEXT as created_at,
+               verified_at::TEXT as verified_at
+        FROM agent_backup_manifests
+        WHERE agent_id = :agent_id::uuid
+        ORDER BY created_at DESC
+        LIMIT 100
+        """,
+        {"agent_id": agent_id},
+    )
+    return {
+        "backups": [
+            {
+                "backup_id": row.get("backup_id"),
+                "agent_id": row.get("agent_id"),
+                "checksum": row.get("checksum"),
+                "artifact_uri": row.get("artifact_uri"),
+                "manifest": _parse_json_obj(row.get("manifest") or "{}"),
+                "restore_readiness": _parse_json_obj(row.get("restore_readiness") or "{}"),
+                "backup_state": row.get("backup_state"),
+                "created_at": row.get("created_at"),
+                "verified_at": row.get("verified_at"),
+            }
+            for row in rows
+        ]
+    }
+
+
+@app.get("/api/backups/{backup_id}/download", name="api_download_agent_backup")
+def api_download_agent_backup(request: Request, backup_id: str) -> Response:
+    """Download the recorded backup manifest JSON."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    db = _get_db()
+    rows = db.query(
+        """
+        SELECT b.backup_id::TEXT as backup_id,
+               b.agent_id::TEXT as agent_id,
+               b.manifest::TEXT as manifest,
+               b.checksum,
+               b.restore_readiness::TEXT as restore_readiness,
+               b.created_at::TEXT as created_at
+        FROM agent_backup_manifests b
+        INNER JOIN agent_memberships mb ON mb.agent_id = b.agent_id
+        WHERE b.backup_id = :backup_id::uuid
+          AND mb.user_id = :user_id::uuid
+          AND mb.role = 'owner'
+          AND mb.revoked_at IS NULL
+        """,
+        {"backup_id": backup_id, "user_id": str(user.user_id)},
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="Backup not found or permission denied")
+    row = rows[0]
+    payload = {
+        "backup_id": row.get("backup_id"),
+        "agent_id": row.get("agent_id"),
+        "checksum": row.get("checksum"),
+        "manifest": _parse_json_obj(row.get("manifest") or "{}"),
+        "restore_readiness": _parse_json_obj(row.get("restore_readiness") or "{}"),
+        "created_at": row.get("created_at"),
+    }
+    return JSONResponse(
+        content=payload,
+        headers={"Content-Disposition": f'attachment; filename="marvain-agent-backup-{backup_id}.json"'},
+    )
 
 
 @app.get("/api/agents/{agent_id}/summary", name="api_agent_summary")
@@ -2557,6 +2874,8 @@ def api_get_agent(request: Request, agent_id: str) -> dict:
     rows = db.query(
         """
         SELECT a.agent_id::TEXT as agent_id, a.name, a.disabled,
+               a.lifecycle_state, a.maturity_state, a.stasis_at::TEXT as stasis_at,
+               a.soft_deleted_at::TEXT as soft_deleted_at,
                a.created_at::TEXT as created_at,
                mb.role, mb.relationship_label
         FROM agents a
@@ -2577,6 +2896,10 @@ def api_get_agent(request: Request, agent_id: str) -> dict:
         "agent_id": row["agent_id"],
         "name": row["name"],
         "disabled": row["disabled"],
+        "lifecycle_state": row.get("lifecycle_state", "active"),
+        "maturity_state": row.get("maturity_state", "immature"),
+        "stasis_at": row.get("stasis_at"),
+        "soft_deleted_at": row.get("soft_deleted_at"),
         "role": row["role"],
         "relationship_label": row.get("relationship_label"),
         "created_at": row["created_at"],
@@ -3285,26 +3608,6 @@ class ConsentUpdate(BaseModel):
     consents: list[ConsentGrant] = Field(default_factory=list, description="List of consent grants")
 
 
-class RecognitionEnrollmentCreate(BaseModel):
-    """Consent-gated recognition enrollment request from the GUI."""
-
-    person_id: str
-    modality: str = Field(..., description="voice or face")
-    artifact_bucket: str | None = None
-    artifact_key: str | None = None
-    artifact_uri: str | None = None
-    content_type: str | None = None
-    embedding: list[float] | None = None
-    model: str | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-class RecognitionDecisionUpdate(BaseModel):
-    """Optional reason supplied when deciding a recognition hypothesis."""
-
-    reason: str | None = None
-
-
 class BiometricProjectionRevoke(BaseModel):
     """Optional reason supplied when revoking a biometric projection."""
 
@@ -3342,23 +3645,6 @@ def _require_active_recognition_consent(db: Any, *, agent_id: str, person_id: st
     return consent
 
 
-def _recognition_vector_literal(values: list[float], expected_dim: int) -> str:
-    if len(values) != expected_dim:
-        raise HTTPException(
-            status_code=400, detail=f"Invalid embedding dim (expected {expected_dim}, got {len(values)})"
-        )
-    return "[" + ",".join(f"{float(x):.6f}" for x in values) + "]"
-
-
-def _projection_table_for_modality(modality: str) -> tuple[str, str, int]:
-    normalized = str(modality or "").strip().lower()
-    if normalized == "voice":
-        return "voiceprints", "voiceprint_id", 256
-    if normalized == "face":
-        return "faceprints", "faceprint_id", 512
-    raise HTTPException(status_code=400, detail="modality must be voice or face")
-
-
 @app.post("/api/people", name="api_create_person")
 def api_create_person(request: Request, body: PersonCreate) -> PersonResponse:
     """Create a new person."""
@@ -3372,22 +3658,19 @@ def api_create_person(request: Request, body: PersonCreate) -> PersonResponse:
     if not check_agent_permission(db, user_id=user.user_id, agent_id=body.agent_id, required_role="admin"):
         raise HTTPException(status_code=403, detail="Requires admin permission on the agent")
 
+    from agent_hub.semantic_outbox import enqueue_semantic_record
+    from agent_hub.semantic_tapdb import TEMPLATE_CODES
     person_id = str(uuid.uuid4())
+    tx = db.begin()
     try:
-        db.execute(
-            """
-            INSERT INTO people (person_id, agent_id, display_name)
-            VALUES (:person_id::uuid, :agent_id::uuid, :display_name)
-        """,
-            {
-                "person_id": person_id,
-                "agent_id": body.agent_id,
-                "display_name": body.display_name,
-            },
-        )
-    except Exception as e:
-        logger.error(f"Failed to create person: {e}")
-        raise HTTPException(status_code=500, detail="Failed to create person")
+        db.execute("INSERT INTO people(person_id,agent_id,display_name) VALUES (:id::uuid,:agent::uuid,:name)",
+            {"id":person_id,"agent":body.agent_id,"name":body.display_name},transaction_id=tx)
+        enqueue_semantic_record(db,transaction_id=tx,agent_id=body.agent_id,source_table="people",source_id=person_id,
+            target_template_code=TEMPLATE_CODES["person"],name=body.display_name,properties={"display_name":body.display_name},lifecycle_state="active")
+        db.commit(tx)
+    except Exception:
+        db.rollback(tx)
+        raise
 
     return PersonResponse(
         person_id=person_id,
@@ -3421,43 +3704,14 @@ def api_update_consent(request: Request, person_id: str, body: ConsentUpdate) ->
 
     agent_id = str(rows[0].get("agent_id", ""))
 
-    try:
-        from datetime import datetime, timezone
-
-        # First, revoke all existing active consents for this person
-        db.execute(
-            """
-            UPDATE consent_grants SET revoked_at = :now::timestamptz
-            WHERE person_id = :person_id::uuid AND revoked_at IS NULL
-        """,
-            {"person_id": person_id, "now": datetime.now(timezone.utc).isoformat()},
-        )
-
-        # Then create new consent grants
-        for consent in body.consents:
-            consent_id = str(uuid.uuid4())
-            expires_at = _parse_expires_at(consent.expires_at)
-
-            db.execute(
-                """
-                INSERT INTO consent_grants (consent_id, agent_id, person_id, consent_type, expires_at)
-                VALUES (:consent_id::uuid, :agent_id::uuid, :person_id::uuid, :consent_type,
-                        CASE WHEN :expires_at IS NULL THEN NULL ELSE :expires_at::timestamptz END)
-            """,
-                {
-                    "consent_id": consent_id,
-                    "agent_id": agent_id,
-                    "person_id": person_id,
-                    "consent_type": str(consent.type or "").strip().lower(),
-                    "expires_at": expires_at.isoformat() if expires_at else None,
-                },
-            )
-
-    except Exception as e:
-        logger.error(f"Failed to update consent: {e}")
-        raise HTTPException(status_code=500, detail="Failed to update consent")
-
-    return {"message": "Consent updated", "person_id": person_id}
+    from recognition_consent import update_consents
+    consents=[]
+    for c in body.consents:
+        kind=str(c.type or "").strip().lower()
+        if kind not in {"voice","face","recording","global"}: raise HTTPException(400,"Invalid consent type")
+        expiry=_parse_expires_at(c.expires_at)
+        consents.append((kind,expiry.isoformat() if expiry else None))
+    return update_consents(db,agent_id=agent_id,person_id=person_id,user_id=user.user_id,consents=consents)
 
 
 @app.get("/api/people/{person_id}/consent", name="api_get_consent")
@@ -3519,387 +3773,110 @@ def api_get_consent(request: Request, person_id: str) -> JSONResponse:
     return resp
 
 
-@app.post("/api/recognition/enrollments", name="api_recognition_create_enrollment")
-def api_recognition_create_enrollment(request: Request, body: RecognitionEnrollmentCreate) -> dict[str, Any]:
-    """Create a consent-gated enrollment observation and optional biometric projection."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+class IdentityCheckCreate(BaseModel):
+    agent_id: str
+    space_id: str
+    purpose: str
+    target_id: str
+    modalities: list[str]
 
-    modality = str(body.modality or "").strip().lower()
-    table_name, id_column, expected_dim = _projection_table_for_modality(modality)
-    if body.embedding is None and not (body.artifact_key or body.artifact_uri):
-        raise HTTPException(status_code=400, detail="Enrollment requires an artifact or embedding")
 
-    db = _get_db()
-    person_rows = db.query(
-        """
-        SELECT person_id::TEXT AS person_id, agent_id::TEXT AS agent_id
-        FROM people
-        WHERE person_id = :person_id::uuid
-        LIMIT 1
-        """,
-        {"person_id": body.person_id},
-    )
-    if not person_rows:
-        raise HTTPException(status_code=404, detail="Person not found")
+@app.post("/api/identity-checks", name="api_identity_check_create")
+def api_identity_check_create(
+    request: Request, body: IdentityCheckCreate, user: AuthenticatedUser = Depends(canonical_get_user)
+) -> dict:
+    """Start a five-minute identity check for a private export or a sensitive action approval."""
+    from recognition_browser import create_check
 
-    agent_id = str(person_rows[0].get("agent_id") or "")
-    _require_gui_admin_for_agent(db, user=user, agent_id=agent_id)
-    consent = _require_active_recognition_consent(db, agent_id=agent_id, person_id=body.person_id, modality=modality)
-    consent_id = str(consent.get("consent_id") or "")
+    return create_check(_get_db(), request=request, user=user, **body.model_dump())
 
-    artifact_id: str | None = None
-    if body.artifact_key or body.artifact_uri:
-        artifact_id = str(uuid.uuid4())
-        uri = body.artifact_uri or (
-            f"s3://{body.artifact_bucket}/{body.artifact_key}" if body.artifact_bucket and body.artifact_key else None
-        )
-        db.execute(
-            """
-            INSERT INTO artifact_references (
-              artifact_id, agent_id, bucket, object_key, uri, media_type, lifecycle_state
-            )
-            VALUES (
-              :artifact_id::uuid, :agent_id::uuid, :bucket, :object_key, :uri, :media_type, 'available'
-            )
-            """,
-            {
-                "artifact_id": artifact_id,
-                "agent_id": agent_id,
-                "bucket": body.artifact_bucket,
-                "object_key": body.artifact_key,
-                "uri": uri,
-                "media_type": body.content_type or ("audio/webm" if modality == "voice" else "image/jpeg"),
-            },
-        )
 
-    observation_id = str(uuid.uuid4())
-    db.execute(
-        """
-        INSERT INTO recognition_observations (
-          recognition_observation_id, agent_id, artifact_id, modality, lifecycle_state, model
-        )
-        VALUES (
-          :observation_id::uuid, :agent_id::uuid,
-          CASE WHEN :artifact_id IS NULL THEN NULL ELSE :artifact_id::uuid END,
-          :modality, :lifecycle_state, :model
-        )
-        """,
-        {
-            "observation_id": observation_id,
-            "agent_id": agent_id,
-            "artifact_id": artifact_id,
-            "modality": modality,
-            "lifecycle_state": "embedded" if body.embedding is not None else "observed",
-            "model": body.model,
-        },
+@app.post("/api/recognition/captures", name="api_recognition_capture")
+async def api_recognition_capture(
+    request: Request,
+    user: AuthenticatedUser = Depends(canonical_get_user),
+    agent_id: str = Form(...),
+    space_id: str = Form(...),
+    modality: str = Form(..., description="face or voice"),
+    file: UploadFile = File(..., description="JPEG or PNG for a face, audio for a voice"),
+    person_id: str | None = Form(None),
+    check_id: str | None = Form(None),
+    session_id: str | None = Form(None),
+) -> dict:
+    """Submit one capture. Choose exactly one target, person_id, check_id or session_id (live face only)."""
+    from recognition_browser import capture
+
+    return await capture(
+        _get_db(), request=request, user=user, cfg=_cfg, s3=_get_s3(), sqs=_get_sqs(),
+        agent_id=agent_id, space_id=space_id, modality=modality, file=file,
+        person_id=person_id, check_id=check_id, session_id=session_id,
     )
 
-    hypothesis_id = str(uuid.uuid4())
-    db.execute(
-        """
-        INSERT INTO recognition_hypotheses (
-          identity_hypothesis_id, recognition_observation_id, candidate_person_id, consent_id,
-          confidence, decision, reason, decided_at
-        )
-        VALUES (
-          :hypothesis_id::uuid, :observation_id::uuid, :person_id::uuid, :consent_id::uuid,
-          :confidence, 'accepted', 'consented enrollment', now()
-        )
-        """,
-        {
-            "hypothesis_id": hypothesis_id,
-            "observation_id": observation_id,
-            "person_id": body.person_id,
-            "consent_id": consent_id,
-            "confidence": 1.0,
-        },
-    )
 
-    projection_id: str | None = None
-    if body.embedding is not None:
-        projection_id = str(uuid.uuid4())
-        db.execute(
-            f"""
-            INSERT INTO {table_name} (
-              {id_column}, agent_id, person_id, embedding, model, consent_id, metadata
-            )
-            VALUES (
-              :projection_id::uuid, :agent_id::uuid, :person_id::uuid,
-              CAST(:embedding AS vector), :model, :consent_id::uuid, :metadata::jsonb
-            )
-            """,
-            {
-                "projection_id": projection_id,
-                "agent_id": agent_id,
-                "person_id": body.person_id,
-                "embedding": _recognition_vector_literal(body.embedding, expected_dim),
-                "model": body.model or ("resemblyzer" if modality == "voice" else "insightface-arcface"),
-                "consent_id": consent_id,
-                "metadata": json.dumps(body.metadata or {}),
-            },
-        )
+@app.get("/api/recognition/captures/{event_id}", name="api_recognition_capture_status")
+def api_recognition_capture_status(event_id: str, user: AuthenticatedUser = Depends(canonical_get_user)) -> dict:
+    """Read a capture's processing status, observation and quality results."""
+    from recognition_browser import capture_status
 
-    return {
-        "ok": True,
-        "person_id": body.person_id,
-        "agent_id": agent_id,
-        "modality": modality,
-        "consent_id": consent_id,
-        "artifact_id": artifact_id,
-        "observation_id": observation_id,
-        "hypothesis_id": hypothesis_id,
-        "projection_id": projection_id,
-    }
+    return capture_status(_get_db(), user=user, event_id=event_id)
 
 
-@app.post("/api/recognition/hypotheses/{hypothesis_id}/accept", name="api_recognition_accept_hypothesis")
-def api_recognition_accept_hypothesis(
-    request: Request, hypothesis_id: str, body: RecognitionDecisionUpdate | None = None
+def _require_identity_check(*, request, user, agent_id, purpose, target_id, check_id):
+    from recognition_browser import consume_check
+    if not check_id:
+        spaces = list_spaces_for_user(_get_db(), user_id=user.user_id)
+        raise HTTPException(428, {"code":"identity_check_required","agent_id":agent_id,
+            "purpose":purpose,"target_id":target_id,
+            "spaces":[{"space_id":s.space_id,"name":s.name} for s in spaces if s.agent_id==agent_id]})
+    return consume_check(_get_db(), request=request, user=user, check_id=check_id,purpose=purpose,target_id=target_id)
+
+
+@app.post("/api/sessions/{session_id}/memory-export", name="api_private_memory_export")
+def api_private_memory_export(
+    request: Request, session_id: str, user: AuthenticatedUser = Depends(canonical_get_user),
+    check_id: str | None = Header(None, alias="X-Marvain-Identity-Check"),
+) -> Response:
+    """Export authorized memories with a completed private_memory_export check. Missing check returns HTTP 428."""
+    from datetime import datetime, timezone
+    from dataclasses import asdict
+    from api_app import _scene_for_session
+    from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore
+    from agent_hub.semantic_lifecycle import MarvainSemanticLifecycle
+    from agent_hub.v4_runtime import resolve_human
+    rows = _get_db().query("SELECT agent_id::text AS agent FROM sessions WHERE session_id=:id::uuid",{"id":session_id})
+    if not rows: raise HTTPException(404,"Session not found")
+    agent_id = rows[0]["agent"]
+    _require_gui_admin_for_agent(_get_db(),user=user,agent_id=agent_id)
+    _require_identity_check(request=request,user=user,agent_id=agent_id,purpose="private_memory_export",target_id=session_id,check_id=check_id)
+    scene, session = _scene_for_session(session_id=session_id,agent_id=agent_id)
+    store = DaylilyTapdbSemanticStore.from_environment()
+    _, principal = resolve_human(store=store,user_id=user.user_id,subject=user.cognito_sub)
+    now = datetime.now(timezone.utc)
+    export = MarvainSemanticLifecycle(store).prepare_scoped_export(scene_semantic_id=scene,session_semantic_id=session,
+        authenticated_principal_id=principal,access_at=now,as_of=now)
+    return Response(json.dumps(asdict(export),default=str),media_type="application/json",
+        headers={"Content-Disposition":f'attachment; filename="marvain-memory-{session_id}.json"',"Cache-Control":"no-store"})
+
+
+@app.post("/api/recognition/hypotheses/{hypothesis_id}/review", name="api_recognition_review")
+def api_recognition_review(
+    hypothesis_id: str, body: RecognitionReviewIn, user: AuthenticatedUser = Depends(canonical_get_user)
 ) -> dict[str, Any]:
-    """Accept a proposed recognition hypothesis with active consent."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
-    db = _get_db()
-    rows = db.query(
-        """
-        SELECT rh.identity_hypothesis_id::TEXT AS hypothesis_id,
-               rh.recognition_observation_id::TEXT AS observation_id,
-               rh.candidate_person_id::TEXT AS person_id,
-               rh.confidence,
-               ro.agent_id::TEXT AS agent_id,
-               ro.space_id::TEXT AS space_id,
-               ro.location_id::TEXT AS location_id,
-               ro.modality
-        FROM recognition_hypotheses rh
-        JOIN recognition_observations ro ON ro.recognition_observation_id = rh.recognition_observation_id
-        WHERE rh.identity_hypothesis_id = :hypothesis_id::uuid
-        LIMIT 1
-        """,
-        {"hypothesis_id": hypothesis_id},
-    )
-    if not rows:
-        raise HTTPException(status_code=404, detail="Hypothesis not found")
-
-    row = rows[0]
-    agent_id = str(row.get("agent_id") or "")
-    person_id = str(row.get("person_id") or "")
-    modality = str(row.get("modality") or "").strip().lower()
-    if not person_id:
-        raise HTTPException(status_code=400, detail="No candidate person to accept")
-
-    _require_gui_admin_for_agent(db, user=user, agent_id=agent_id)
-    consent = _require_active_recognition_consent(db, agent_id=agent_id, person_id=person_id, modality=modality)
-    consent_id = str(consent.get("consent_id") or "")
-    reason = (body.reason if body else None) or "accepted by operator"
-
-    db.execute(
-        """
-        UPDATE recognition_hypotheses
-        SET decision = 'accepted', consent_id = :consent_id::uuid, reason = :reason, decided_at = now()
-        WHERE identity_hypothesis_id = :hypothesis_id::uuid
-        """,
-        {"hypothesis_id": hypothesis_id, "consent_id": consent_id, "reason": reason},
-    )
-    db.execute(
-        """
-        UPDATE recognition_hypotheses
-        SET decision = 'rejected', reason = 'superseded by accepted hypothesis', decided_at = now()
-        WHERE recognition_observation_id = :observation_id::uuid
-          AND identity_hypothesis_id <> :hypothesis_id::uuid
-          AND decision = 'proposed'
-        """,
-        {"observation_id": row.get("observation_id"), "hypothesis_id": hypothesis_id},
-    )
-    db.execute(
-        """
-        UPDATE recognition_observations
-        SET lifecycle_state = 'matched'
-        WHERE recognition_observation_id = :observation_id::uuid
-        """,
-        {"observation_id": row.get("observation_id")},
-    )
-
-    presence_id = str(uuid.uuid4())
-    db.execute(
-        """
-        INSERT INTO presence_assertions (
-          presence_assertion_id, agent_id, space_id, location_id, person_id,
-          identity_hypothesis_id, confidence, status
-        )
-        VALUES (
-          :presence_id::uuid, :agent_id::uuid,
-          CASE WHEN :space_id IS NULL THEN NULL ELSE :space_id::uuid END,
-          CASE WHEN :location_id IS NULL THEN NULL ELSE :location_id::uuid END,
-          :person_id::uuid, :hypothesis_id::uuid, :confidence, 'present'
-        )
-        """,
-        {
-            "presence_id": presence_id,
-            "agent_id": agent_id,
-            "space_id": row.get("space_id"),
-            "location_id": row.get("location_id"),
-            "person_id": person_id,
-            "hypothesis_id": hypothesis_id,
-            "confidence": float(row.get("confidence") or 0.0),
-        },
-    )
-    return {
-        "ok": True,
-        "hypothesis_id": hypothesis_id,
-        "decision": "accepted",
-        "consent_id": consent_id,
-        "presence_assertion_id": presence_id,
-    }
-
-
-@app.post("/api/recognition/hypotheses/{hypothesis_id}/reject", name="api_recognition_reject_hypothesis")
-def api_recognition_reject_hypothesis(
-    request: Request, hypothesis_id: str, body: RecognitionDecisionUpdate | None = None
-) -> dict[str, Any]:
-    """Reject a recognition hypothesis without creating a person."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
-    db = _get_db()
-    rows = db.query(
-        """
-        SELECT ro.agent_id::TEXT AS agent_id
-        FROM recognition_hypotheses rh
-        JOIN recognition_observations ro ON ro.recognition_observation_id = rh.recognition_observation_id
-        WHERE rh.identity_hypothesis_id = :hypothesis_id::uuid
-        LIMIT 1
-        """,
-        {"hypothesis_id": hypothesis_id},
-    )
-    if not rows:
-        raise HTTPException(status_code=404, detail="Hypothesis not found")
-
-    agent_id = str(rows[0].get("agent_id") or "")
-    _require_gui_admin_for_agent(db, user=user, agent_id=agent_id)
-    db.execute(
-        """
-        UPDATE recognition_hypotheses
-        SET decision = 'rejected', reason = :reason, decided_at = now()
-        WHERE identity_hypothesis_id = :hypothesis_id::uuid
-        """,
-        {"hypothesis_id": hypothesis_id, "reason": (body.reason if body else None) or "rejected by operator"},
-    )
-    return {"ok": True, "hypothesis_id": hypothesis_id, "decision": "rejected"}
-
-
-@app.post("/api/recognition/observations/{observation_id}/no-match", name="api_recognition_observation_no_match")
-def api_recognition_observation_no_match(
-    request: Request, observation_id: str, body: RecognitionDecisionUpdate | None = None
-) -> dict[str, Any]:
-    """Mark an observation as no-match without creating a person."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
-    db = _get_db()
-    rows = db.query(
-        """
-        SELECT recognition_observation_id::TEXT AS observation_id, agent_id::TEXT AS agent_id
-        FROM recognition_observations
-        WHERE recognition_observation_id = :observation_id::uuid
-        LIMIT 1
-        """,
-        {"observation_id": observation_id},
-    )
-    if not rows:
-        raise HTTPException(status_code=404, detail="Observation not found")
-
-    agent_id = str(rows[0].get("agent_id") or "")
-    _require_gui_admin_for_agent(db, user=user, agent_id=agent_id)
-    reason = (body.reason if body else None) or "marked no-match by operator"
-    db.execute(
-        """
-        UPDATE recognition_observations
-        SET lifecycle_state = 'no_match'
-        WHERE recognition_observation_id = :observation_id::uuid
-        """,
-        {"observation_id": observation_id},
-    )
-    db.execute(
-        """
-        UPDATE recognition_hypotheses
-        SET decision = 'rejected', reason = :reason, decided_at = now()
-        WHERE recognition_observation_id = :observation_id::uuid
-          AND decision = 'proposed'
-        """,
-        {"observation_id": observation_id, "reason": reason},
-    )
-    no_match_hypothesis_id = str(uuid.uuid4())
-    db.execute(
-        """
-        INSERT INTO recognition_hypotheses (
-          identity_hypothesis_id, recognition_observation_id, candidate_person_id,
-          confidence, decision, reason, decided_at
-        )
-        VALUES (
-          :hypothesis_id::uuid, :observation_id::uuid, NULL,
-          0, 'no_match', :reason, now()
-        )
-        """,
-        {"hypothesis_id": no_match_hypothesis_id, "observation_id": observation_id, "reason": reason},
-    )
-    return {
-        "ok": True,
-        "observation_id": observation_id,
-        "decision": "no_match",
-        "hypothesis_id": no_match_hypothesis_id,
-    }
+    """Submit the authorized reviewer's decision on a recognition hypothesis."""
+    return review_recognition_hypothesis(hypothesis_id=hypothesis_id, body=body, user=user)
 
 
 @app.post("/api/recognition/biometrics/{projection_id}/revoke", name="api_recognition_revoke_biometric")
 def api_recognition_revoke_biometric(
-    request: Request, projection_id: str, body: BiometricProjectionRevoke | None = None
+    projection_id: str, body: BiometricProjectionRevoke | None = None,
+    user: AuthenticatedUser = Depends(canonical_get_user),
 ) -> dict[str, Any]:
     """Revoke an active voiceprint or faceprint projection."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
 
     db = _get_db()
-    rows = db.query(
-        """
-        SELECT 'voice' AS modality, voiceprint_id::TEXT AS projection_id,
-               agent_id::TEXT AS agent_id, person_id::TEXT AS person_id
-        FROM voiceprints
-        WHERE voiceprint_id = :projection_id::uuid
-        UNION ALL
-        SELECT 'face' AS modality, faceprint_id::TEXT AS projection_id,
-               agent_id::TEXT AS agent_id, person_id::TEXT AS person_id
-        FROM faceprints
-        WHERE faceprint_id = :projection_id::uuid
-        LIMIT 1
-        """,
-        {"projection_id": projection_id},
-    )
-    if not rows:
-        raise HTTPException(status_code=404, detail="Biometric projection not found")
-
-    row = rows[0]
-    modality = str(row.get("modality") or "")
-    table_name, id_column, _expected_dim = _projection_table_for_modality(modality)
-    agent_id = str(row.get("agent_id") or "")
-    _require_gui_admin_for_agent(db, user=user, agent_id=agent_id)
-    metadata = {"revocation_reason": (body.reason if body else None) or "revoked by operator"}
-    db.execute(
-        f"""
-        UPDATE {table_name}
-        SET revoked_at = now(),
-            metadata = COALESCE(metadata, '{{}}'::jsonb) || :metadata::jsonb
-        WHERE {id_column} = :projection_id::uuid
-        """,
-        {"projection_id": projection_id, "metadata": json.dumps(metadata)},
-    )
-    return {"ok": True, "projection_id": projection_id, "modality": modality, "revoked": True}
+    from recognition_browser import revoke_projection
+    return revoke_projection(db=db, user=user, projection_id=projection_id,
+                             reason=(body.reason if body else None) or "Revoked by signed-in operator")
 
 
 class PersonUpdate(BaseModel):
@@ -4034,190 +4011,32 @@ def api_link_person_account(request: Request, person_id: str, body: PersonLinkAc
     if not urows:
         raise HTTPException(status_code=404, detail="User not found")
 
-    tx = db.begin()
-    try:
-        db.execute(
-            """
-            DELETE FROM person_accounts
-            WHERE agent_id = :agent_id::uuid
-              AND (user_id = :user_id::uuid OR person_id = :person_id::uuid)
-            """,
-            {"agent_id": agent_id, "user_id": link_user_id, "person_id": person_id},
-            transaction_id=tx,
-        )
+    existing_links = db.query(
+        """
+        SELECT user_id::TEXT AS user_id, person_id::TEXT AS person_id
+        FROM person_accounts
+        WHERE agent_id = :agent_id::uuid
+          AND (user_id = :user_id::uuid OR person_id = :person_id::uuid)
+        """,
+        {"agent_id": agent_id, "user_id": link_user_id, "person_id": person_id},
+    )
+    for row in existing_links:
+        if str(row["user_id"]) != str(link_user_id) or str(row["person_id"]) != str(person_id):
+            raise HTTPException(
+                status_code=409,
+                detail="Person/account link already exists for this agent. Reassignment requires a lifecycle request.",
+            )
+
+    if not existing_links:
         db.execute(
             """
             INSERT INTO person_accounts(person_account_id, agent_id, user_id, person_id)
             VALUES(:id::uuid, :agent_id::uuid, :user_id::uuid, :person_id::uuid)
             """,
             {"id": str(uuid.uuid4()), "agent_id": agent_id, "user_id": link_user_id, "person_id": person_id},
-            transaction_id=tx,
         )
-        db.commit(tx)
-    except Exception:
-        db.rollback(tx)
-        raise
 
     return {"ok": True, "agent_id": agent_id, "person_id": person_id, "user_id": link_user_id}
-
-
-class EnrollmentArtifactIn(BaseModel):
-    artifact_key: str
-    artifact_bucket: str | None = None
-    content_type: str | None = None
-    space_id: str | None = None
-
-
-def _pick_space_for_agent(*, db, agent_id: str) -> str:
-    rows = db.query(
-        "SELECT space_id::TEXT as space_id FROM spaces WHERE agent_id = :agent_id::uuid ORDER BY created_at ASC LIMIT 1",
-        {"agent_id": agent_id},
-    )
-    if not rows or not rows[0].get("space_id"):
-        raise HTTPException(status_code=400, detail="Agent has no spaces (create a space first)")
-    return str(rows[0]["space_id"])
-
-
-def _enqueue_recognition_event(
-    *, event_id: str, agent_id: str, space_id: str, person_id: str, event_type: str, payload: dict
-) -> bool:
-    qurl = str(os.getenv("RECOGNITION_QUEUE_URL", "")).strip()
-    if not qurl:
-        return False
-    try:
-        _get_sqs().send_message(
-            QueueUrl=qurl,
-            MessageBody=json.dumps(
-                {
-                    "event_id": event_id,
-                    "agent_id": agent_id,
-                    "space_id": space_id,
-                    "device_id": None,
-                    "person_id": person_id,
-                    "type": event_type,
-                    "payload": payload,
-                }
-            ),
-        )
-        return True
-    except Exception as exc:
-        logger.warning("Failed to enqueue recognition event: %s", exc)
-        return False
-
-
-def _create_recognition_event(
-    *, request: Request, person_id: str, event_type: str, artifact: EnrollmentArtifactIn
-) -> dict[str, Any]:
-    """Server-side ingestion for enrollment events (browser -> S3 -> queue)."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
-    db = _get_db()
-    rows = db.query(
-        """
-        SELECT p.person_id::TEXT as person_id,
-               p.agent_id::TEXT as agent_id
-        FROM people p
-        JOIN agent_memberships m ON p.agent_id = m.agent_id
-        WHERE p.person_id = :person_id::uuid
-          AND m.user_id = :user_id::uuid
-          AND m.role IN ('admin', 'owner')
-          AND m.revoked_at IS NULL
-        LIMIT 1
-        """,
-        {"person_id": person_id, "user_id": str(user.user_id)},
-    )
-    if not rows:
-        raise HTTPException(status_code=404, detail="Person not found or permission denied")
-    agent_id = str(rows[0].get("agent_id") or "").strip()
-    modality = "voice" if event_type == "voice.sample" else "face" if event_type == "face.snapshot" else ""
-    if modality:
-        _require_active_recognition_consent(db, agent_id=agent_id, person_id=person_id, modality=modality)
-
-    # Choose a space for anchoring the event (events require space_id).
-    space_id = str(artifact.space_id or "").strip()
-    if space_id:
-        # Ensure the space belongs to the same agent and the user can access it.
-        srows = db.query(
-            """
-            SELECT 1
-            FROM spaces s
-            JOIN agent_memberships m ON s.agent_id = m.agent_id
-            WHERE s.space_id = :space_id::uuid
-              AND s.agent_id = :agent_id::uuid
-              AND m.user_id = :user_id::uuid
-              AND m.revoked_at IS NULL
-            LIMIT 1
-            """,
-            {"space_id": space_id, "agent_id": agent_id, "user_id": str(user.user_id)},
-        )
-        if not srows:
-            raise HTTPException(status_code=404, detail="Space not found")
-    else:
-        space_id = _pick_space_for_agent(db=db, agent_id=agent_id)
-
-    artifact_key = str(artifact.artifact_key or "").strip()
-    if not artifact_key:
-        raise HTTPException(status_code=400, detail="artifact_key is required")
-    artifact_bucket = str(artifact.artifact_bucket or "").strip() or str(_cfg.artifact_bucket or "").strip()
-    if not artifact_bucket:
-        raise HTTPException(status_code=500, detail="Artifact bucket not configured")
-
-    payload = {
-        "artifact_bucket": artifact_bucket,
-        "artifact_key": artifact_key,
-        "content_type": artifact.content_type,
-        "enroll_person_id": person_id,
-        "source": "browser_enrollment",
-    }
-
-    event_id = str(uuid.uuid4())
-    db.execute(
-        """
-        INSERT INTO events(event_id, agent_id, space_id, person_id, type, payload)
-        VALUES(:event_id::uuid, :agent_id::uuid, :space_id::uuid, :person_id::uuid, :type, :payload::jsonb)
-        """,
-        {
-            "event_id": event_id,
-            "agent_id": agent_id,
-            "space_id": space_id,
-            "person_id": person_id,
-            "type": event_type,
-            "payload": json.dumps(payload),
-        },
-    )
-
-    queued = _enqueue_recognition_event(
-        event_id=event_id,
-        agent_id=agent_id,
-        space_id=space_id,
-        person_id=person_id,
-        event_type=event_type,
-        payload=payload,
-    )
-
-    try:
-        broadcast_event(
-            event_type="events.new",
-            agent_id=agent_id,
-            space_id=space_id,
-            payload={"event": {"event_id": event_id, "type": event_type, "payload": payload, "person_id": person_id}},
-        )
-    except Exception:
-        pass
-
-    return {"ok": True, "event_id": event_id, "queued": queued, "space_id": space_id}
-
-
-@app.post("/api/people/{person_id}/enroll/voice", name="api_enroll_voice")
-def api_enroll_voice(request: Request, person_id: str, body: EnrollmentArtifactIn) -> dict[str, Any]:
-    return _create_recognition_event(request=request, person_id=person_id, event_type="voice.sample", artifact=body)
-
-
-@app.post("/api/people/{person_id}/enroll/face", name="api_enroll_face")
-def api_enroll_face(request: Request, person_id: str, body: EnrollmentArtifactIn) -> dict[str, Any]:
-    return _create_recognition_event(request=request, person_id=person_id, event_type="face.snapshot", artifact=body)
 
 
 @app.get("/people", name="gui_people")
@@ -4784,11 +4603,11 @@ def api_get_action(request: Request, action_id: str) -> dict:
 
 
 @app.post("/api/actions/{action_id}/approve", name="api_approve_action")
-def api_approve_action(request: Request, action_id: str) -> dict:
-    """Approve a proposed action."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+def api_approve_action(
+    request: Request, action_id: str, user: AuthenticatedUser = Depends(canonical_get_user),
+    check_id: str | None = Header(None, alias="X-Marvain-Identity-Check"),
+) -> dict:
+    """Record a human approval. Sensitive actions require a sensitive_action_approval check or return HTTP 428."""
 
     db = _get_db()
 
@@ -4812,10 +4631,20 @@ def api_approve_action(request: Request, action_id: str) -> dict:
             status_code=400, detail=f"Action is not in proposed status (current: {action.get('status')})"
         )
 
+    from agent_hub.action_service import requires_identity_check
+    full_action = load_action(db, action_id)
+    if full_action is None:
+        raise HTTPException(404, "Action not found")
+    identity_check_id = None
+    if requires_identity_check(full_action["required_scopes"]):
+        identity_check_id = _require_identity_check(request=request, user=user, agent_id=str(action["agent_id"]),
+            purpose="sensitive_action_approval", target_id=action_id, check_id=check_id)
+
     try:
         approve_action(
             db,
             action_id=action_id,
+            identity_check_id=identity_check_id,
             user_id=str(user.user_id),
             audit_bucket=_cfg.audit_bucket,
             sqs_client=_get_sqs(),
@@ -4996,6 +4825,8 @@ class GuiMemoryCandidateCreate(BaseModel):
     space_id: str
     content: str = Field(..., min_length=1, max_length=10000)
     tier: str = "semantic"
+    provenance_class: str = "external_interaction"
+    interacting_agent_id: str | None = None
     session_id: str | None = None
     subject_person_id: str | None = None
     tags: list[str] = []
@@ -5012,6 +4843,14 @@ class MemoryCandidatePatch(BaseModel):
     subject_person_id: str | None = None
     participants: list[str] | None = None
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class MemoryAnnotationCreate(BaseModel):
+    annotation_type: str = Field(..., description="comment, dispute, downweight, incorrect, or proposed_classification")
+    comment: str | None = Field(default=None, max_length=5000)
+    proposed_tier: str | None = None
+    weight_delta: float = Field(default=0.0, ge=-1.0, le=1.0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class MemoryCandidateCommit(BaseModel):
@@ -5386,6 +5225,7 @@ def gui_memories(request: Request) -> Response:
             "memories": memories_data,
             "tier_counts": tier_counts,
             "memory_kinds": memory_kind_options(),
+            "memory_provenance_classes": memory_provenance_options(),
             "agents": agents_data,
             "spaces": spaces_data,
             "people": people_data,
@@ -5855,7 +5695,7 @@ def gui_recognition(request: Request) -> Response:
                    ro.agent_id::TEXT AS agent_id, ro.space_id::TEXT AS space_id,
                    ro.location_id::TEXT AS location_id, ro.device_id::TEXT AS device_id,
                    ro.session_id::TEXT AS session_id, ro.artifact_id::TEXT AS artifact_id,
-                   ro.modality, ro.lifecycle_state, ro.model AS model_name, ro.created_at::TEXT AS created_at,
+                   ro.modality, ro.lifecycle_state, ro.model_id || '@' || ro.model_version AS model_name, ro.created_at::TEXT AS created_at,
                    a.name AS agent_name, s.name AS space_name, l.name AS location_name, d.name AS device_name
             FROM recognition_observations ro
             JOIN agents a ON a.agent_id = ro.agent_id
@@ -5870,7 +5710,7 @@ def gui_recognition(request: Request) -> Response:
         )
         hypotheses = _query_for_agent_ids(
             """
-            SELECT rh.identity_hypothesis_id::TEXT AS hypothesis_id,
+            SELECT rh.requested_projection, rh.identity_hypothesis_id::TEXT AS hypothesis_id,
                    rh.recognition_observation_id::TEXT AS observation_id,
                    ro.agent_id::TEXT AS agent_id, rh.candidate_person_id::TEXT AS candidate_person_id,
                    p.display_name AS person_name, rh.confidence AS score, rh.decision, rh.consent_id::TEXT AS consent_id,
@@ -5901,7 +5741,7 @@ def gui_recognition(request: Request) -> Response:
             """
             SELECT rh.identity_hypothesis_id::TEXT AS hypothesis_id,
                    rh.recognition_observation_id::TEXT AS observation_id,
-                   ro.agent_id::TEXT AS agent_id, rh.decision, rh.confidence AS score, rh.reason
+                   ro.agent_id::TEXT AS agent_id, rh.decision, rh.confidence AS score, rh.rationale AS reason
             FROM recognition_hypotheses rh
             JOIN recognition_observations ro ON ro.recognition_observation_id = rh.recognition_observation_id
             WHERE ro.agent_id::TEXT IN (__AGENT_IDS__)
@@ -5966,61 +5806,19 @@ def gui_recognition(request: Request) -> Response:
             agent_ids,
         )
         revocation_statuses = _query_for_agent_ids(
-            """
-            SELECT vp.agent_id::TEXT AS agent_id,
-                   p.display_name || ' voice enrollment' AS subject,
-                   CASE
-                     WHEN vp.revoked_at IS NOT NULL THEN 'revoked'
-                     WHEN NOT EXISTS (
-                       SELECT 1 FROM consent_grants cg
-                       WHERE cg.agent_id = vp.agent_id
-                         AND cg.person_id = vp.person_id
-                         AND cg.consent_type IN ('voice', 'global')
-                         AND cg.revoked_at IS NULL
-                         AND (cg.expires_at IS NULL OR cg.expires_at > now())
-                     ) THEN 'stale'
-                     ELSE 'not revoked'
-                   END AS status,
-                   COALESCE(vp.revoked_at::TEXT, vp.created_at::TEXT) AS updated_at,
-                   vp.voiceprint_id::TEXT AS projection_id,
-                   'voice' AS modality
-            FROM voiceprints vp
-            JOIN people p ON p.person_id = vp.person_id
-            WHERE vp.agent_id::TEXT IN (__AGENT_IDS__)
-            UNION ALL
-            SELECT fp.agent_id::TEXT AS agent_id,
-                   p.display_name || ' face enrollment' AS subject,
-                   CASE
-                     WHEN fp.revoked_at IS NOT NULL THEN 'revoked'
-                     WHEN NOT EXISTS (
-                       SELECT 1 FROM consent_grants cg
-                       WHERE cg.agent_id = fp.agent_id
-                         AND cg.person_id = fp.person_id
-                         AND cg.consent_type IN ('face', 'global')
-                         AND cg.revoked_at IS NULL
-                         AND (cg.expires_at IS NULL OR cg.expires_at > now())
-                     ) THEN 'stale'
-                     ELSE 'not revoked'
-                   END AS status,
-                   COALESCE(fp.revoked_at::TEXT, fp.created_at::TEXT) AS updated_at,
-                   fp.faceprint_id::TEXT AS projection_id,
-                   'face' AS modality
-            FROM faceprints fp
-            JOIN people p ON p.person_id = fp.person_id
-            WHERE fp.agent_id::TEXT IN (__AGENT_IDS__)
-            ORDER BY updated_at DESC
-            LIMIT 100
-            """,
-            agent_ids,
-        )
-        readiness_statuses = [
-            {
-                "name": "Consent-gated recognition controls",
-                "agent_id": agent_ids[0] if agent_ids else "",
-                "status": "ready",
-                "detail": "Enrollment, hypothesis decisions, no-match, and projection revocation are available.",
-            }
-        ]
+            """SELECT bp.agent_id::text AS agent_id, p.display_name || ' ' || bp.modality || ' enrollment' AS subject,
+                      CASE WHEN bp.lifecycle_state<>'active' THEN bp.lifecycle_state
+                           WHEN cg.revoked_at IS NOT NULL OR cg.expires_at<=now() THEN 'stale'
+                           ELSE 'not revoked' END AS status,
+                      COALESCE(bp.revoked_at,bp.created_at)::text AS updated_at,
+                      bp.biometric_projection_id::text AS projection_id,bp.modality
+               FROM biometric_projections bp JOIN people p ON p.person_id=bp.person_id
+               JOIN consent_grants cg ON cg.consent_id=bp.consent_id
+               WHERE bp.agent_id::text IN (__AGENT_IDS__) ORDER BY bp.created_at DESC LIMIT 100""", agent_ids)
+        readiness_statuses = [{"name":"Voice recognition","agent_id":"","status":"on demand" if os.environ.get("RECOGNITION_EXECUTION_MODE")=="lambda_on_demand" else "not configured",
+            "detail":"SQS-triggered CPU service; capture processing is recorded in observations."},
+            {"name":"Face recognition","agent_id":"","status":"on demand" if os.environ.get("RECOGNITION_EXECUTION_MODE")=="lambda_on_demand" else "not configured",
+            "detail":"AWS Rekognition; one-face detection and comparison to reviewed references."}]
     except Exception as exc:
         error = _gui_error_text(exc)
 
@@ -6113,6 +5911,159 @@ def api_observability_failure_scenarios(request: Request) -> JSONResponse:
     from marvain_cli.failure import failure_catalog
 
     return JSONResponse({"failure_scenarios": failure_catalog()})
+
+
+@app.get("/saved-moments", name="gui_saved_moments")
+def gui_saved_moments(request: Request) -> Response:
+    user = _gui_get_user(request)
+    if not user:
+        return _gui_redirect_to_login(request=request, next_path="/saved-moments")
+    spaces = list_spaces_for_user(_get_db(), user_id=user.user_id)
+    return templates.TemplateResponse(request, "saved_moments.html", {
+        "user": {"email": user.email, "user_id": str(user.user_id)},
+        "stage": _cfg.stage, "active_page": "spaces",
+        "spaces": [{"space_id": sp.space_id, "agent_id": sp.agent_id,
+                    "name": sp.name, "agent_name": sp.agent_name} for sp in spaces],
+        **_get_ws_context(request),
+    })
+
+
+def _moment_user(request):
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(401, "Not authenticated")
+    return user
+
+
+@app.get("/api/saved-moments/mode")
+def api_moment_mode(request: Request, agent_id: str, space_id: str):
+    from saved_moments import context, state
+    return state(context(_get_db(), user=_moment_user(request), agent_id=agent_id, space_id=space_id))
+
+
+@app.post("/api/saved-moments/mode")
+async def api_moment_mode_update(request: Request):
+    from saved_moments import context, update_grant
+    body = await request.json()
+    ctx = context(_get_db(), user=_moment_user(request), agent_id=body.get("agent_id"), space_id=body.get("space_id"))
+    return update_grant(ctx, body)
+
+
+@app.post("/api/saved-moments/authorize")
+async def api_moment_authorize(request: Request):
+    from saved_moments import context, authorize
+    user = _moment_user(request)
+    body = await request.json()
+    db = _get_db()
+    ctx = context(db, user=user, agent_id=body.get("agent_id"), space_id=body.get("space_id"))
+    return authorize(db, ctx=ctx, user=user, body=body)
+
+
+@app.get("/api/saved-moments")
+def api_moments(request: Request, agent_id: str, space_id: str, include_media: bool = True):
+    from saved_moments import context, list_moments
+    ctx = context(_get_db(), user=_moment_user(request), agent_id=agent_id, space_id=space_id)
+    return list_moments(ctx, bucket=_cfg.artifact_bucket, s3=_get_s3(), include_media=include_media)
+
+
+@app.post("/api/saved-moments")
+async def api_moment_save(request: Request):
+    from saved_moments import save
+    return await save(_get_db(), request=request, user=_moment_user(request), cfg=_cfg, s3=_get_s3())
+
+
+@app.get("/dogs", name="gui_dogs")
+def gui_dogs(request: Request) -> Response:
+    user = _gui_get_user(request)
+    if not user:
+        return _gui_redirect_to_login(request=request, next_path="/dogs")
+    spaces = list_spaces_for_user(_get_db(), user_id=user.user_id)
+    return templates.TemplateResponse(request, "dogs.html", {
+        "user": {"email": user.email, "user_id": str(user.user_id)},
+        "stage": _cfg.stage, "active_page": "dogs",
+        "spaces": [{"space_id": sp.space_id, "agent_id": sp.agent_id,
+                    "name": sp.name, "agent_name": sp.agent_name} for sp in spaces],
+        **_get_ws_context(request),
+    })
+
+
+def _dog_request_user(request: Request):
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(401, "Not authenticated")
+    return user
+
+
+@app.get("/api/dogs")
+def api_dogs(request: Request, agent_id: str, space_id: str):
+    from dog_recognition import context, list_dogs
+    user = _dog_request_user(request)
+    ctx = context(_get_db(), user=user, agent_id=agent_id, space_id=space_id)
+    return list_dogs(ctx, bucket=_cfg.artifact_bucket, s3=_get_s3())
+
+
+@app.post("/api/dogs")
+async def api_dog_create(request: Request):
+    from dog_recognition import context, create_dog
+    user = _dog_request_user(request)
+    body = await request.json()
+    ctx = context(_get_db(), user=user, agent_id=body.get("agent_id"), space_id=body.get("space_id"))
+    return create_dog(ctx, name=body.get("name"), caretaker_confirmed=body.get("caretaker_confirmed"))
+
+
+@app.post("/api/dogs/{dog_id}/photos")
+async def api_dog_reference(request: Request, dog_id: str):
+    from dog_recognition import capture
+    return await capture(_get_db(), request=request, user=_dog_request_user(request),
+                         cfg=_cfg, s3=_get_s3(), dog_id=dog_id)
+
+
+@app.post("/api/dogs/references/{reference_id}/review")
+async def api_dog_reference_review(request: Request, reference_id: str):
+    from dog_recognition import context, review_reference
+    user = _dog_request_user(request)
+    body = await request.json()
+    ctx = context(_get_db(), user=user, agent_id=body.get("agent_id"), space_id=body.get("space_id"))
+    return review_reference(ctx, reference_id=reference_id, decision=body.get("decision"))
+
+
+@app.post("/api/dogs/captures")
+async def api_dog_capture(request: Request):
+    from dog_recognition import capture
+    return await capture(_get_db(), request=request, user=_dog_request_user(request), cfg=_cfg, s3=_get_s3())
+
+
+@app.get("/api/dogs/photos/{photo_id}")
+def api_dog_photo_status(request: Request, photo_id: str, agent_id: str, space_id: str):
+    from dog_recognition import context, photo_status
+    ctx = context(_get_db(), user=_dog_request_user(request), agent_id=agent_id, space_id=space_id)
+    return photo_status(ctx, photo_id=photo_id)
+
+
+@app.post("/api/dogs/photos/{photo_id}/process")
+async def api_dog_photo_process(request: Request, photo_id: str):
+    from dog_recognition import context, start_processing
+    body = await request.json()
+    ctx = context(_get_db(), user=_dog_request_user(request), agent_id=body.get("agent_id"), space_id=body.get("space_id"))
+    return start_processing(ctx, photo_id=photo_id, bucket=_cfg.artifact_bucket)
+
+
+@app.post("/api/dogs/photos/{photo_id}/approve")
+async def api_dog_photo_approve(request: Request, photo_id: str):
+    from dog_recognition import context, approve_photo
+    body = await request.json()
+    ctx = context(_get_db(), user=_dog_request_user(request), agent_id=body.get("agent_id"), space_id=body.get("space_id"))
+    return approve_photo(ctx, photo_id=photo_id, bucket=_cfg.artifact_bucket, s3=_get_s3())
+
+
+@app.post("/api/dogs/captures/{photo_id}/result")
+async def api_dog_capture_result(request: Request, photo_id: str):
+    from dog_recognition import context, finish_capture
+    user = _dog_request_user(request)
+    body = await request.json()
+    ctx = context(_get_db(), user=user, agent_id=body.get("agent_id"), space_id=body.get("space_id"))
+    return finish_capture(_get_db(), ctx=ctx, user=user, photo_id=photo_id, session_id=body.get("session_id"),
+                          bucket=_cfg.artifact_bucket, s3=_get_s3())
 
 
 @app.get("/live-session", name="gui_live_session")
@@ -6304,6 +6255,10 @@ def api_create_memory(request: Request, body: GuiMemoryCandidateCreate) -> dict:
         tier = normalize_memory_kind(body.tier, default="semantic")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        provenance_class = normalize_memory_provenance_class(body.provenance_class)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # Verify user has access to this agent
     rows = db.query(
@@ -6327,6 +6282,8 @@ def api_create_memory(request: Request, body: GuiMemoryCandidateCreate) -> dict:
         "scene_context": body.scene_context,
         "modality": body.modality,
         "related_memory_ids": body.related_memory_ids,
+        "provenance_class": provenance_class,
+        "interacting_agent_id": body.interacting_agent_id,
     }
     db.execute(
         """
@@ -6353,7 +6310,8 @@ def api_create_memory(request: Request, body: GuiMemoryCandidateCreate) -> dict:
     db.execute(
         """
         INSERT INTO memory_candidates(memory_candidate_id, agent_id, source_event_id, space_id, session_id,
-                                      subject_person_id, tier, content, participants, confidence, lifecycle_state)
+                                      subject_person_id, tier, content, participants, confidence, lifecycle_state,
+                                      provenance_class, interacting_agent_id)
         VALUES (
             :candidate_id::uuid,
             :agent_id::uuid,
@@ -6365,7 +6323,9 @@ def api_create_memory(request: Request, body: GuiMemoryCandidateCreate) -> dict:
             :content,
             :participants::jsonb,
             :confidence,
-            'candidate'
+            'candidate',
+            :provenance_class,
+            CASE WHEN :interacting_agent_id IS NULL THEN NULL ELSE :interacting_agent_id::uuid END
         )
         """,
         {
@@ -6379,6 +6339,8 @@ def api_create_memory(request: Request, body: GuiMemoryCandidateCreate) -> dict:
             "content": content,
             "participants": json.dumps(body.participants),
             "confidence": body.confidence,
+            "provenance_class": provenance_class,
+            "interacting_agent_id": body.interacting_agent_id,
         },
     )
 
@@ -6387,6 +6349,7 @@ def api_create_memory(request: Request, body: GuiMemoryCandidateCreate) -> dict:
         "source_event_id": event_id,
         "created": True,
         "status": "candidate",
+        "provenance_class": provenance_class,
     }
 
 
@@ -6403,8 +6366,11 @@ def _candidate_row_for_user(
                mc.space_id::TEXT as space_id,
                mc.session_id::TEXT as session_id,
                mc.subject_person_id::TEXT as subject_person_id,
+               mc.provenance_class,
+               mc.interacting_agent_id::TEXT as interacting_agent_id,
                p.display_name as subject_person_name,
                mc.tier, mc.content, mc.participants::TEXT as participants,
+               mc.classification::TEXT as classification,
                mc.model, mc.confidence, mc.lifecycle_state,
                mc.tapdb_euid, mc.created_at::TEXT as created_at,
                mc.reviewed_at::TEXT as reviewed_at,
@@ -6429,6 +6395,10 @@ def _normalize_candidate_row(row: dict[str, Any]) -> dict[str, Any]:
         participants = json.loads(row.get("participants") or "[]")
     except Exception:
         participants = []
+    try:
+        classification = json.loads(row.get("classification") or "{}")
+    except Exception:
+        classification = {}
     return {
         "memory_candidate_id": row.get("memory_candidate_id"),
         "agent_id": row.get("agent_id"),
@@ -6440,9 +6410,12 @@ def _normalize_candidate_row(row: dict[str, Any]) -> dict[str, Any]:
         "session_id": row.get("session_id"),
         "subject_person_id": row.get("subject_person_id"),
         "subject_person_name": row.get("subject_person_name"),
+        "provenance_class": row.get("provenance_class") or "external_interaction",
+        "interacting_agent_id": row.get("interacting_agent_id"),
         "tier": row.get("tier"),
         "content": row.get("content"),
         "participants": participants,
+        "classification": classification,
         "model": row.get("model"),
         "confidence": row.get("confidence"),
         "lifecycle_state": row.get("lifecycle_state"),
@@ -6461,12 +6434,26 @@ def _create_live_session_memory_candidate(
     content: str,
 ) -> str:
     candidate_ids: list[str] = []
-    for tier in classify_memory_kinds(content):
+    try:
+        classifications = classify_memory_event(
+            text=content,
+            modality="text",
+            source_evidence_id=event_id,
+            actor_type="user",
+            source="live_session_chat",
+            provider=memory_classifier_from_environment(api_key=get_secret_json(_cfg.openai_secret_arn)["api_key"]),
+        )
+    except MemoryClassifierUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not classifications:
+        raise HTTPException(status_code=503, detail="classification_unavailable: no memory classifications returned")
+    for classification in classifications:
         candidate_id = str(uuid.uuid4())
         db.execute(
             """
             INSERT INTO memory_candidates(memory_candidate_id, agent_id, source_event_id, space_id, session_id,
-                                          tier, content, participants, confidence, lifecycle_state)
+                                          tier, content, participants, confidence, lifecycle_state,
+                                          provenance_class, classification, model)
             VALUES (
                 :candidate_id::uuid,
                 :agent_id::uuid,
@@ -6476,8 +6463,11 @@ def _create_live_session_memory_candidate(
                 :tier,
                 :content,
                 :participants::jsonb,
-                1.0,
-                'candidate'
+                :confidence,
+                'candidate',
+                :provenance_class,
+                :classification::jsonb,
+                :model
             )
             """,
             {
@@ -6486,9 +6476,13 @@ def _create_live_session_memory_candidate(
                 "event_id": event_id,
                 "space_id": session["space_id"],
                 "session_id": session["session_id"],
-                "tier": tier,
+                "tier": classification.kind,
                 "content": content,
                 "participants": json.dumps([f"user:{user.user_id}"]),
+                "confidence": classification.confidence,
+                "provenance_class": classification.provenance_class,
+                "classification": json.dumps(classification.as_metadata()),
+                "model": classification.model_provider_id,
             },
         )
         candidate_ids.append(candidate_id)
@@ -6518,8 +6512,11 @@ def api_list_memory_candidates(request: Request, state: str | None = None, agent
                    mc.space_id::TEXT as space_id,
                    mc.session_id::TEXT as session_id,
                    mc.subject_person_id::TEXT as subject_person_id,
+                   mc.provenance_class,
+                   mc.interacting_agent_id::TEXT as interacting_agent_id,
                    p.display_name as subject_person_name,
                    mc.tier, mc.content, mc.participants::TEXT as participants,
+                   mc.classification::TEXT as classification,
                    mc.model, mc.confidence, mc.lifecycle_state,
                    mc.tapdb_euid, mc.created_at::TEXT as created_at,
                    mc.reviewed_at::TEXT as reviewed_at,
@@ -6559,55 +6556,21 @@ def api_get_memory_candidate(request: Request, candidate_id: str) -> dict:
 
 @app.patch("/api/memory-candidates/{candidate_id}", name="api_patch_memory_candidate")
 def api_patch_memory_candidate(request: Request, candidate_id: str, body: MemoryCandidatePatch) -> dict:
-    """Edit a reviewable memory candidate."""
+    """Reject direct user mutation of agent-owned memory candidates."""
     user = _gui_get_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     db = _get_db()
-    row = _candidate_row_for_user(db, candidate_id=candidate_id, user_id=str(user.user_id), require_admin=True)
+    row = _candidate_row_for_user(db, candidate_id=candidate_id, user_id=str(user.user_id))
     if not row:
         raise HTTPException(status_code=404, detail="Memory candidate not found or permission denied")
-    if row.get("lifecycle_state") not in ("candidate", "scored"):
-        raise HTTPException(status_code=409, detail="Only candidate or scored memory candidates can be edited")
-
-    updates: list[str] = []
-    params: dict[str, Any] = {"candidate_id": candidate_id}
-    if body.content is not None:
-        if not body.content.strip():
-            raise HTTPException(status_code=400, detail="content required")
-        updates.append("content = :content")
-        params["content"] = body.content.strip()
-    if body.tier is not None:
-        try:
-            normalize_memory_kind(body.tier)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        updates.append("tier = :tier")
-        params["tier"] = body.tier
-    if body.subject_person_id is not None:
-        updates.append(
-            "subject_person_id = CASE WHEN :subject_person_id = '' THEN NULL ELSE :subject_person_id::uuid END"
-        )
-        params["subject_person_id"] = body.subject_person_id
-    if body.participants is not None:
-        updates.append("participants = :participants::jsonb")
-        params["participants"] = json.dumps(body.participants)
-    if body.confidence is not None:
-        updates.append("confidence = :confidence")
-        params["confidence"] = body.confidence
-
-    if not updates:
-        return {"memory_candidate_id": candidate_id, "updated": False}
-
-    db.execute(
-        f"""
-        UPDATE memory_candidates
-        SET {", ".join(updates)}
-        WHERE memory_candidate_id = :candidate_id::uuid
-        """,
-        params,
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            "Agent-owned memory candidates cannot be edited directly. "
+            "Use memory annotations to comment, dispute, downweight, or propose a classification."
+        ),
     )
-    return {"memory_candidate_id": candidate_id, "updated": True}
 
 
 @app.post("/api/memory-candidates/{candidate_id}/reject", name="api_reject_memory_candidate")
@@ -6660,6 +6623,8 @@ def api_commit_memory_candidate(request: Request, candidate_id: str, body: Memor
         "source_action_id": row.get("source_action_id"),
         "memory_candidate_id": candidate_id,
         "commit_policy": "manual_candidate_review_v1",
+        "provenance_class": row.get("provenance_class") or "external_interaction",
+        "interacting_agent_id": row.get("interacting_agent_id"),
         "ranking_features": {
             "source_excerpt": str(row.get("content") or "")[:240],
             "keyword_match": [],
@@ -6677,7 +6642,7 @@ def api_commit_memory_candidate(request: Request, candidate_id: str, body: Memor
         INSERT INTO memories (memory_id, agent_id, space_id, tier, content, participants, provenance,
                               subject_person_id, tags, scene_context, modality, confidence, related_memory_ids,
                               memory_candidate_id, source_event_id, source_action_id, session_id,
-                              lifecycle_state, recall_explanation)
+                              lifecycle_state, recall_explanation, provenance_class, interacting_agent_id)
         VALUES (
             :memory_id::uuid,
             :agent_id::uuid,
@@ -6697,7 +6662,9 @@ def api_commit_memory_candidate(request: Request, candidate_id: str, body: Memor
             CASE WHEN :source_action_id IS NULL THEN NULL ELSE :source_action_id::uuid END,
             CASE WHEN :session_id IS NULL THEN NULL ELSE :session_id::uuid END,
             'committed',
-            :recall_explanation::jsonb
+            :recall_explanation::jsonb,
+            :provenance_class,
+            CASE WHEN :interacting_agent_id IS NULL THEN NULL ELSE :interacting_agent_id::uuid END
         )
         """,
         {
@@ -6707,7 +6674,14 @@ def api_commit_memory_candidate(request: Request, candidate_id: str, body: Memor
             "tier": row["tier"],
             "content": row["content"],
             "participants": row.get("participants") or "[]",
-            "provenance": json.dumps({"source": "gui_candidate_commit", "user_id": str(user.user_id)}),
+            "provenance": json.dumps(
+                {
+                    "source": "gui_candidate_commit",
+                    "user_id": str(user.user_id),
+                    "provenance_class": row.get("provenance_class") or "external_interaction",
+                    "interacting_agent_id": row.get("interacting_agent_id"),
+                }
+            ),
             "subject_person_id": row.get("subject_person_id"),
             "tags": "{" + ",".join(commit_body.tags) + "}" if commit_body.tags else "{}",
             "scene_context": commit_body.scene_context,
@@ -6721,6 +6695,8 @@ def api_commit_memory_candidate(request: Request, candidate_id: str, body: Memor
             "source_action_id": row.get("source_action_id"),
             "session_id": row.get("session_id"),
             "recall_explanation": json.dumps(recall_explanation),
+            "provenance_class": row.get("provenance_class") or "external_interaction",
+            "interacting_agent_id": row.get("interacting_agent_id"),
         },
     )
     db.execute(
@@ -6737,7 +6713,7 @@ def api_commit_memory_candidate(request: Request, candidate_id: str, body: Memor
 
 @app.delete("/api/memories/{memory_id}", name="api_delete_memory")
 def api_delete_memory(request: Request, memory_id: str) -> dict:
-    """Delete a memory."""
+    """Tombstone a memory without mutating agent-owned memory content."""
     user = _gui_get_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -6782,7 +6758,130 @@ def api_delete_memory(request: Request, memory_id: str) -> dict:
         logger.error(f"Failed to delete memory: {e}")
         raise HTTPException(status_code=500, detail="Failed to delete memory")
 
-    return {"message": "Memory deleted", "memory_id": memory_id, "tombstoned": True}
+    return {"message": "Memory tombstoned", "memory_id": memory_id, "tombstoned": True}
+
+
+def _memory_access_row_for_user(
+    db: Any,
+    *,
+    memory_id: str,
+    user_id: str,
+    roles: str = "('member', 'admin', 'owner')",
+) -> dict[str, Any] | None:
+    rows = db.query(
+        f"""
+        SELECT m.memory_id::TEXT as memory_id, m.agent_id::TEXT as agent_id
+        FROM memories m
+        INNER JOIN agent_memberships mb ON m.agent_id = mb.agent_id
+        WHERE m.memory_id = :memory_id::uuid
+          AND mb.user_id = :user_id::uuid
+          AND mb.role IN {roles}
+          AND mb.revoked_at IS NULL
+        """,
+        {"memory_id": memory_id, "user_id": user_id},
+    )
+    return rows[0] if rows else None
+
+
+def _normalize_annotation_row(row: dict[str, Any]) -> dict[str, Any]:
+    metadata = row.get("metadata") or {}
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except Exception:
+            metadata = {}
+    return {
+        "memory_annotation_id": row.get("memory_annotation_id"),
+        "memory_id": row.get("memory_id"),
+        "agent_id": row.get("agent_id"),
+        "user_id": row.get("user_id"),
+        "annotation_type": row.get("annotation_type"),
+        "comment": row.get("comment"),
+        "proposed_tier": row.get("proposed_tier"),
+        "weight_delta": row.get("weight_delta", 0),
+        "metadata": metadata,
+        "created_at": row.get("created_at"),
+    }
+
+
+@app.get("/api/memories/{memory_id}/annotations", name="api_list_memory_annotations")
+def api_list_memory_annotations(request: Request, memory_id: str) -> dict:
+    """List user annotations for an agent-owned memory."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    db = _get_db()
+    access = _memory_access_row_for_user(db, memory_id=memory_id, user_id=str(user.user_id))
+    if not access:
+        raise HTTPException(status_code=404, detail="Memory not found or permission denied")
+    rows = db.query(
+        """
+        SELECT memory_annotation_id::TEXT as memory_annotation_id,
+               memory_id::TEXT as memory_id,
+               agent_id::TEXT as agent_id,
+               user_id::TEXT as user_id,
+               annotation_type, comment, proposed_tier, weight_delta,
+               metadata::TEXT as metadata,
+               created_at::TEXT as created_at
+        FROM memory_annotations
+        WHERE memory_id = :memory_id::uuid
+        ORDER BY created_at DESC
+        LIMIT 100
+        """,
+        {"memory_id": memory_id},
+    )
+    return {"annotations": [_normalize_annotation_row(row) for row in rows]}
+
+
+@app.post("/api/memories/{memory_id}/annotations", name="api_create_memory_annotation")
+def api_create_memory_annotation(request: Request, memory_id: str, body: MemoryAnnotationCreate) -> dict:
+    """Annotate, dispute, downweight, or propose classification without editing the memory."""
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    annotation_type = str(body.annotation_type or "").strip().lower()
+    allowed = {"comment", "dispute", "downweight", "incorrect", "proposed_classification"}
+    if annotation_type not in allowed:
+        raise HTTPException(status_code=400, detail=f"annotation_type must be one of {sorted(allowed)}")
+    proposed_tier = None
+    if body.proposed_tier is not None:
+        try:
+            proposed_tier = normalize_memory_kind(body.proposed_tier)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if annotation_type == "proposed_classification" and not proposed_tier:
+        raise HTTPException(status_code=400, detail="proposed_tier is required for proposed_classification")
+
+    db = _get_db()
+    access = _memory_access_row_for_user(db, memory_id=memory_id, user_id=str(user.user_id))
+    if not access:
+        raise HTTPException(status_code=404, detail="Memory not found or permission denied")
+    annotation_id = str(uuid.uuid4())
+    db.execute(
+        """
+        INSERT INTO memory_annotations(memory_annotation_id, memory_id, agent_id, user_id, annotation_type,
+                                       comment, proposed_tier, weight_delta, metadata)
+        VALUES (:annotation_id::uuid, :memory_id::uuid, :agent_id::uuid, :user_id::uuid, :annotation_type,
+                :comment, :proposed_tier, :weight_delta, :metadata::jsonb)
+        """,
+        {
+            "annotation_id": annotation_id,
+            "memory_id": memory_id,
+            "agent_id": access["agent_id"],
+            "user_id": str(user.user_id),
+            "annotation_type": annotation_type,
+            "comment": body.comment,
+            "proposed_tier": proposed_tier,
+            "weight_delta": body.weight_delta,
+            "metadata": json.dumps(body.metadata),
+        },
+    )
+    return {
+        "memory_annotation_id": annotation_id,
+        "memory_id": memory_id,
+        "annotation_type": annotation_type,
+        "proposed_tier": proposed_tier,
+    }
 
 
 @app.post("/api/memories/{memory_id}/supersede", name="api_supersede_memory")
@@ -6860,6 +6959,8 @@ def api_get_memory(request: Request, memory_id: str) -> dict:
                m.location_id::TEXT as location_id,
                l.name as location_name,
                m.lifecycle_state,
+               m.provenance_class,
+               m.interacting_agent_id::TEXT as interacting_agent_id,
                m.tapdb_euid,
                m.tombstoned_at::TEXT as tombstoned_at,
                m.recall_explanation::TEXT as recall_explanation,
@@ -6924,6 +7025,23 @@ def api_get_memory(request: Request, memory_id: str) -> dict:
             "created_at": row.get("tombstone_created_at"),
         }
 
+    annotation_rows = db.query(
+        """
+        SELECT memory_annotation_id::TEXT as memory_annotation_id,
+               memory_id::TEXT as memory_id,
+               agent_id::TEXT as agent_id,
+               user_id::TEXT as user_id,
+               annotation_type, comment, proposed_tier, weight_delta,
+               metadata::TEXT as metadata,
+               created_at::TEXT as created_at
+        FROM memory_annotations
+        WHERE memory_id = :memory_id::uuid
+        ORDER BY created_at DESC
+        LIMIT 100
+        """,
+        {"memory_id": memory_id},
+    )
+
     return {
         "memory_id": row["memory_id"],
         "agent_id": row["agent_id"],
@@ -6937,6 +7055,8 @@ def api_get_memory(request: Request, memory_id: str) -> dict:
         "location_id": row.get("location_id"),
         "location_name": row.get("location_name"),
         "lifecycle_state": row.get("lifecycle_state"),
+        "provenance_class": row.get("provenance_class") or "external_interaction",
+        "interacting_agent_id": row.get("interacting_agent_id"),
         "tapdb_euid": row.get("tapdb_euid"),
         "tombstoned_at": row.get("tombstoned_at"),
         "tier": row["tier"],
@@ -6954,6 +7074,7 @@ def api_get_memory(request: Request, memory_id: str) -> dict:
         "modality": row.get("modality", "text"),
         "confidence": row.get("confidence", 1.0),
         "related_memory_ids": row.get("related_memory_ids") or [],
+        "annotations": [_normalize_annotation_row(annotation) for annotation in annotation_rows],
     }
 
 
@@ -7140,6 +7261,87 @@ def api_presign_upload(request: Request, body: ArtifactPresign) -> dict:
     )
 
     return {"upload_url": url, "key": key, "bucket": _cfg.artifact_bucket, "purpose": purpose}
+
+
+@app.post("/api/session-media", name="api_session_media")
+async def api_session_media(request: Request) -> dict:
+    """Persist a browser-recorded segment under its private canonical session."""
+    from datetime import datetime, timezone
+    from browser_activation import browser_route
+    from api_app import _scene_for_session
+    from agent_hub.semantic_outbox import enqueue_semantic_graph
+    from agent_hub.semantic_tapdb import TEMPLATE_CODES, EXTERNAL_REFERENCE_TEMPLATE, GraphObjectWrite, GraphObjectRef, GraphLinkWrite
+    from agent_hub.memory_service import MemoryLayer, MemoryPurpose
+
+    user = _gui_get_user(request)
+    if not user:
+        raise HTTPException(401, "Not authenticated")
+    form = await request.form()
+    sid = str(uuid.UUID(str(form.get("session_id") or "")))
+    segment = str(uuid.UUID(str(form.get("segment_id") or "")))
+    file = form.get("file")
+    if file is None:
+        raise HTTPException(400, "Recording segment is required")
+    db = _get_db()
+    rows = db.query("""SELECT agent_id::text AS agent_id,space_id::text AS space_id,metadata
+        FROM sessions WHERE session_id=:sid::uuid""", {"sid": sid})
+    if len(rows) != 1:
+        raise HTTPException(404, "Session not found")
+    row = rows[0]
+    metadata = row["metadata"] if isinstance(row["metadata"], dict) else json.loads(row["metadata"])
+    if metadata.get("actor_type") != "user" or metadata.get("actor_id") != user.user_id:
+        raise HTTPException(403, "Recording belongs to another principal")
+    route, binding = browser_route(user=user, agent_id=row["agent_id"], space_id=row["space_id"])
+    if not binding["record_media"] or not route.policy.raw_capture_allowed or not route.policy.permits(
+        authenticated_principal_id=route.policy.owner_principal_id, purpose=MemoryPurpose.DETAIL,
+        layer=MemoryLayer.RAW_ARTIFACT, at=datetime.now(timezone.utc)):
+        raise HTTPException(403, "Recording is not permitted by this session policy")
+    scene, canonical_session = _scene_for_session(session_id=sid, agent_id=row["agent_id"])
+    existing = db.query("SELECT payload FROM events WHERE event_id=:id::uuid AND agent_id=:aid::uuid AND space_id=:space::uuid AND type='recording.segment'",
+        {"id": segment, "aid": row["agent_id"], "space": row["space_id"]})
+    if existing:
+        payload = existing[0]["payload"]
+        if isinstance(payload, str): payload = json.loads(payload)
+        if payload["session_id"] != sid:
+            raise HTTPException(409, "Segment identity belongs to another session")
+        return {"status": "stored", "segment_id": segment, "uri": payload["uri"]}
+    content_type = str(file.content_type or "application/octet-stream")
+    if not content_type.startswith(("audio/", "video/", "image/")):
+        raise HTTPException(400, "Only audio, video or image session media is supported")
+    if not _cfg.artifact_bucket:
+        raise HTTPException(503, "Artifact bucket is not configured")
+    key = f"private-session-media/user_id={user.user_id}/session_id={sid}/{segment}"
+    content = await file.read()
+    _get_s3().put_object(Bucket=_cfg.artifact_bucket, Key=key, Body=content, ContentType=content_type)
+    uri = f"s3://{_cfg.artifact_bucket}/{key}"
+    details = {"uri": uri, "media_type": content_type, "byte_count": len(content), "session_id": sid,
+               "recorder_id": str(form.get("recorder_id") or ""), "sequence": int(str(form.get("sequence") or "0")),
+               "source": str(form.get("source") or ""), "captured_at": str(form.get("captured_at") or ""),
+               "access_policy": route.policy.as_properties()}
+    obj = GraphObjectWrite("artifact", TEMPLATE_CODES["artifact_reference"], f"recording:{segment}", details, "stored")
+    source = GraphObjectWrite("source", EXTERNAL_REFERENCE_TEMPLATE, uri,
+        {"root_euid": uri, "external_identifier": {"system": "aws-s3", "target_euid": uri,
+         "href": None, "base_url": None, "graph_data_path": None, "object_detail_path_template": None,
+         "auth_mode": "none"}}, "active")
+    ref = GraphObjectRef(key="artifact")
+    links = [GraphLinkWrite(ref, GraphObjectRef(semantic_id=scene), "IN_SCENE"),
+             GraphLinkWrite(ref, GraphObjectRef(key="source"), "has_external_reference"),
+             GraphLinkWrite(ref, GraphObjectRef(semantic_id=canonical_session), "IN_SESSION"),
+             GraphLinkWrite(ref, GraphObjectRef(semantic_id=route.policy.owner_principal_id), "OWNER_PRINCIPAL")]
+    links.extend(GraphLinkWrite(ref, GraphObjectRef(semantic_id=reader), "READER_PRINCIPAL")
+                 for reader in route.policy.reader_principal_ids)
+    tx = db.begin()
+    try:
+        db.execute("""INSERT INTO events(event_id,agent_id,space_id,type,payload)
+            VALUES (:id::uuid,:aid::uuid,:space::uuid,'recording.segment',:payload::jsonb)""",
+            {"id": segment, "aid": row["agent_id"], "space": row["space_id"], "payload": json.dumps(details)}, transaction_id=tx)
+        enqueue_semantic_graph(db, transaction_id=tx, agent_id=row["agent_id"], source_table="events", source_id=segment,
+                               objects=(obj, source), links=tuple(links), primary_key="artifact")
+        db.commit(tx)
+    except Exception:
+        db.rollback(tx)
+        raise
+    return {"status": "stored", "semantic_status": "queued", "segment_id": segment, "uri": uri}
 
 
 @app.post("/api/artifacts/upload", name="api_upload_artifact")
@@ -7381,7 +7583,7 @@ def gui_profile(request: Request) -> Response:
     user = _gui_get_user(request)
     if not user:
         return _gui_redirect_to_login(
-            request=request, next_path=str(request.scope.get("path") or "/"), clear_session=False
+            request=request, next_path=str(request.scope.get("path") or "/")
         )
 
     db = _get_db()
@@ -7440,7 +7642,7 @@ def gui_livekit_test(request: Request, space_id: str | None = None) -> Response:
     user = _gui_get_user(request)
     if not user:
         return _gui_redirect_to_login(
-            request=request, next_path=str(request.scope.get("path") or "/"), clear_session=False
+            request=request, next_path=str(request.scope.get("path") or "/")
         )
 
     # Fetch spaces for dropdown
@@ -7479,7 +7681,7 @@ async def gui_livekit_token(request: Request, body: LiveKitTokenIn) -> LiveKitTo
     user = _gui_get_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    return await _mint_livekit_token_for_user(user=user, space_id=body.space_id, room_mode=body.room_mode)
+    return await _mint_livekit_token_for_user(user=user, space_id=body.space_id, room_mode=body.room_mode, session_id=body.session_id)
 
 
 @app.get("/agents/{agent_id}", name="gui_agent_detail")
@@ -7487,7 +7689,7 @@ def gui_agent_detail(request: Request, agent_id: str) -> Response:
     user = _gui_get_user(request)
     if not user:
         return _gui_redirect_to_login(
-            request=request, next_path=str(request.scope.get("path") or "/"), clear_session=False
+            request=request, next_path=str(request.scope.get("path") or "/")
         )
 
     db = _get_db()

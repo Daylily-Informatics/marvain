@@ -33,7 +33,7 @@ PY
 DB_SECRET_ARN=$(python3 - <<'PY'
 import json, os, sys
 outs=json.loads(os.environ['OUTPUTS_JSON'])
-print(next(o['OutputValue'] for o in outs if o['OutputKey']=='DbSecretArn'))
+print(next(o['OutputValue'] for o in outs if o['OutputKey']=='MarvainAuroraSecretArn'))
 PY
 )
 

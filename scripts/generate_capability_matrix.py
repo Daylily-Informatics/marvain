@@ -134,7 +134,11 @@ def _dedupe(items: Iterable[SourceItem]) -> tuple[SourceItem, ...]:
 
 def collect_fastapi_routes(root: Path = ROOT) -> tuple[SourceItem, ...]:
     items: list[SourceItem] = []
-    for path in (root / "functions" / "hub_api").glob("*.py"):
+    paths = list((root / "functions" / "hub_api").glob("*.py"))
+    paths.append(root / "layers/shared/python/agent_hub/observability_routes.py")
+    for path in paths:
+        if not path.is_file():
+            continue
         tree = _read_ast(path)
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -262,7 +266,7 @@ def collect_sql_tables(root: Path = ROOT) -> tuple[SourceItem, ...]:
     for path in sql_paths:
         text = path.read_text(encoding="utf-8")
         for match in SQL_TABLE_RE.finditer(text):
-            table = match.group(1).strip('"')
+            table = match.group(1).rsplit(".", 1)[-1].strip('"')
             line = text.count("\n", 0, match.start()) + 1
             items.append(_source_item(table, f"{_rel(path)}:{line}"))
     return _dedupe(items)

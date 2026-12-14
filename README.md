@@ -18,6 +18,276 @@ Realtime media plane:
 
 - Designed to pair with **LiveKit** (Cloud first or self-host later). The Hub provides the sideband control channel and persistent state.
 
+## Marvain 4.2 deployment
+
+The CLI uses `cli-core-yo==3.0.3`. The Hub uses FastAPI, Jinja2 and
+`daylily-auth-cognito[web,cli]==4.0.0` with Marvain's own Cognito pool,
+Hosted UI and Google identity provider. LSMC Login and Login GUI 4.5.18 are
+separate services. Marvain has no broker dependency.
+
+Start browser sign-in at the stack's `CognitoLoginUrl`. The Hub prepares
+one-use PKCE transactions in the stack's DynamoDB table, with a ten-minute
+expiry. Use HTTPS for callbacks and sign out. After upgrading, sign in
+again and start any pending identity checks with the new credential.
+See the [authorization and recognition API](docs/authorization.md) for
+the bearer, session, WebSocket and consent contracts.
+
+The Hub and responder must deploy together. Both use the stack's
+`LiveKitAgentName` as `LIVEKIT_AGENT_NAME`. A persona name is not a
+dispatch address. Operator command `marvain deployment room-dispatches
+--room "$ROOM"` calls LiveKit's dispatch API for that exact room and
+reports job status and worker IDs without message or media content.
+
+### Database identities
+
+Marvain uses `daylily-tapdb==16.0.0` with the `gui` extra for the Hub.
+Keep the existing Aurora cluster and pool when upgrading. Review
+[TapDB 16 migration](https://github.com/Daylily-Informatics/daylily-tapdb/blob/16.0.0/docs/tapdb-16-release-notes.md)
+with the database owner first. Resolve outstanding writes using the old
+template coordinates. Keep issued IDs, lineage and stored template definitions
+unchanged. Marvain reads the 32 exact historical `MVN` definitions from
+4.0.23 and their linked XRF identifiers through the same access policies.
+The Hub and writer resolve operational source receipts under either stored
+coordinate in one query. New records use only the current `marvain` templates
+and typed references. An original command can replay its adopted result.
+Do not submit a previously written source as a new command.
+Fresh schema initialization is for empty databases only.
+
+| Stack input or output | Purpose |
+| --- | --- |
+| `MarvainAuroraSecretArn` output | Database operator only. No Lambda receives the owner credential. |
+| `OperationalDbSecretArn` input | Data API and TLS connection credential for Marvain-owned operational tables. The `DbSecretArn` output exposes this reference. |
+| `TapdbRuntimeSecretArn` and `TapdbRuntimeUsername` inputs | Separate constrained TapDB principal bound to `/tmp/marvain-tapdb.json` for Hub and writer. |
+
+Use a personal PlatformPowerUser profile for Ohio operator commands. Pass
+the explicit config, environment, profile and region on every invocation.
+Use the database owner's native TapDB 16 operator environment and the
+historical registries for adoption. Require PostgreSQL 18.6 tools and
+the supported Aurora writer patch. Manage the engine outside SAM.
+
+Follow the [in-place migration guide](https://github.com/Daylily-Informatics/daylily-tapdb/blob/39704d4/docs/marvain-migration-to-16.md)
+for the exact operator commands. This installation uses a shared, explicitly
+owned public schema. Run the [TapDB migration operator](https://github.com/Daylily-Informatics/daylily-tapdb/tree/d21a33d)
+in its own environment. Its hosted identity support and Aurora migration
+fixes are separate from the application's pinned 16.0.0 package. Preserve
+the original registry for inventory. Supply the current registry for new
+template claims. After migration, use native `tapdb db data seed` with
+`--skip-existing` and `tapdb db runtime-principal bind` with its reviewed
+plan. Both commands must receive `--hosted-config-identity /tmp/marvain-tapdb.json`.
+The operator's local configuration path must never become the hosted identity.
+
+1. Run `marvain deployment migration-inputs --deployer-profile "$DEPLOYER_PROFILE" --execution-role-name "$CFN_ROLE_NAME" --target-version 18.6`
+   with the database operator selected through the root CLI option `--profile`.
+   The operator reads Aurora and the stack. Only the personal
+   `MarvainOhioDeployer` session reads the execution role. A denied lookup
+   leaves the command unsuccessful. For the specific implicit PostgreSQL schema owner
+   case, `marvain deployment align-public-owner` names the database owner
+   explicitly. It refuses to take another owner's schema.
+2. Create each credential once with `marvain deployment create-database-secret`
+   and use native `tapdb db runtime-principal bootstrap` for each login.
+   Use `marvain_operational` with `marvain deployment grant-operational-access`
+   after creating the operational tables. The login gets no future-table,
+   delete or TapDB grants. Bind the separate TapDB runtime through its native
+   operator after migration at the hosted path. Use TLS with verify-full.
+3. The writer commits the resulting identifier in the TapDB inbox before
+   committing operational status. A redelivery reuses that result. Before
+   switching, reconcile old processed receipts with their written projections
+   through the TapDB ORM. The operator-only command
+   `marvain deployment adopt-writer-results --operator-config "$OPERATOR_CONFIG" --attribution "$ACTOR" --cluster "$CLUSTER"`
+   plans in a read-only transaction. Under the preserved migration's
+   maintenance authority, after quiescence and before activating the writer,
+   apply the same operation with an attributed write and `--apply`. A missing
+   or conflicting projection aborts the transaction. Reruns leave adopted
+   receipts alone. This procedure never reconstructs an identifier.
+   Dot stays disabled unless separately provisioned. Enabling it needs
+   an independent tenant binding and transport login, plus explicit grants on
+   the two Dot event tables for the service and writer.
+4. Build from an exported numeric tag on the approved Ohio EC2 host. Activate the
+   tagged tree at `/home/ubuntu/marvain-$RELEASE` and run the maintained
+   [release script](infrastructure/build_ohio_release.sh) in an ubuntu tmux
+   session with the tag, instance ID, builder role ARN, worker repository URI
+   and recognition repository URI in that order. It publishes both images and
+   packages SAM. The builder needs no database credentials.
+5. Use `marvain deployment prepare-release-config` with both published
+   digest URIs, version, runtime secret ARNs and TapDB username. It writes
+   a new private config with the selected personal profile. Keep the release
+   bundle and parameter file together. The administrator manages the
+   stack-specific Lambda permissions boundary and execution role.
+   Both the deployer and CloudFormation execution role need
+   `cloudformation:CreateChangeSet` on the regional SAM transform
+   `arn:aws:cloudformation:us-east-2:aws:transform/Serverless-2016-10-31`.
+   A transform denial before stack execution requires correcting the policy
+   on the denied principal. Reuse the staged release after the correction.
+   Leave the migrated database and paused traffic in place.
+6. After database adoption and runtime binding, select the authorized
+   deployer profile explicitly. Deploy both services using the same release
+   with `marvain deploy --no-guided --prebuilt-template "$SAM_TEMPLATE" --execution-role-arn "$ROLE_ARN"`.
+   Use the CloudFormation disposition for deployment and the LiveKit room
+   dispatch for routing. Keep the writer paused if the data cutover stops.
+
+### Identify databases and consumers before retirement
+
+Use the personal Ohio operator profile with the original environment.
+Run these read-only commands before taking down the stack or its Data API.
+Keep their output in the private maintenance record.
+
+```bash
+operator=(marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT"
+          --profile "$OPERATOR_PROFILE" --region "$REGION" deployment)
+"${operator[@]}" retirement-inventory
+"${operator[@]}" retirement-consumers
+"${operator[@]}" retirement-references --scan-region us-east-2 --scan-region us-east-1
+"${operator[@]}" retirement-network
+```
+
+The inventory includes the selected stack and names prefixed with its name
+and a hyphen. Review each independently. A null policy means the template
+omits DeletionPolicy. AWS applies the resource type's default. The consumer
+report identifies database owners, logins, current client sessions and
+matching regional CloudFormation parameters. Paused applications may have
+no sessions. Shared credentials, hard-coded clients and historical users
+cannot be excluded by this report. Check the deployed template for internal
+references. The references command lists stacks named for Marvain and
+looks for stack imports, parameter and output references, and Lambda
+environment or layer references across the supplied regions. It reports
+names only. The network command lists VPC interfaces and active peerings
+in the selected deployment region. Neither covers external OAuth clients,
+third-party integrations or all access through shared AWS accounts.
+Present affected resources, users, retention and unresolved
+dependencies before asking for destructive approval. These read commands
+do not authorize teardown.
+
+After explicit retirement approval, select the original inventory receipt
+for `deployment retire-build-assets --inventory "$INVENTORY"`. The default
+lists the source bucket and three ECR repositories owned by the release
+prerequisite stack. Adding `--apply` permanently removes their object
+versions and image digests. Application artifact and audit buckets are
+outside this command. Keep the build assets if the release must be
+redeployable without a rebuild. The command does not delete stacks.
+Use CloudFormation's final stack disposition to record each deletion.
+Resolve a failed deletion through the administrator before retrying.
+The normal deployment role cannot perform a full teardown.
+
+### Recover a failed application update
+
+Keep the saved maintenance record and keep traffic paused. The database
+conversion runs independently of CloudFormation. An application rollback
+does not undo the database conversion. Never reopen the previous Hub or
+responder against an incompatible schema.
+
+Use the original stack events to identify both the first deployment error
+and any failure to reverse changes. Use the UTC start of each operation
+to isolate the affected resources. The command omits resource properties.
+Treat service error text as private operational evidence.
+
+```bash
+marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" \
+  --profile "$OPERATOR_PROFILE" --region "$REGION" deployment stack-failures \
+  --started-at "$STARTED_AT"
+```
+
+If an IAM event reports a missing entity, correlate its request ID with
+CloudTrail before retrying. A prior rollback can remove a boundary and then
+stop while restoring a policy. Retrying the removal against the same role
+can fail even if the role still exists. The operator uses the personal Ohio
+profile to read global IAM events in us-east-1 for the stack execution role.
+CloudTrail delivery can lag stack events. An empty interval is inconclusive.
+
+```bash
+marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" \
+  --profile "$OPERATOR_PROFILE" --region "$REGION" deployment rollback-iam-events \
+  --started-at "$STARTED_AT"
+```
+
+Match each failure to the preceding successful changes. If a boundary
+was already removed, have the administrator restore the expected
+pre-rollback state on the affected roles before continuing. Keep traffic
+paused while the administrator resolves policy drift.
+
+For example, a change set that only
+references existing queues and the Aurora cluster can still require
+`sqs:GetQueueAttributes` and `rds:DescribeDBClusters` on the execution
+role. Use `marvain deployment resource-ids` with the explicit operator
+profile to identify the stack-owned targets for the administrator.
+
+If the stack reaches `UPDATE_ROLLBACK_FAILED`, use the original maintenance
+record to show the target and its associated execution role.
+
+```bash
+marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" \
+  --profile "$OPERATOR_PROFILE" --region "$REGION" deployment continue-rollback \
+  --record "$RECORD"
+```
+
+Resolve the rollback failure with the administrator before using `--apply`.
+Restoring a role's previous configuration can require removing a newly
+attached boundary. After removing it, a policy conditioned on that boundary
+cannot restore the previous inline policy. Review both
+`iam:DeleteRolePermissionsBoundary` and `iam:PutRolePolicy` for the
+specific affected roles with the administrator. Do not leave recovery
+exceptions in the normal deployment role. Obtain approval for
+the rollback's resource changes. The command continues the rollback
+without forcing completion, skipping resources or passing a new role.
+The request ID records submission. Follow the stack through
+`UPDATE_ROLLBACK_COMPLETE` using `marvain status` with the same operator
+settings. If it fails again, use the new failure event to scope recovery.
+Retry the selected tagged release only after addressing the original
+deployment error. See [ContinueUpdateRollback](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_ContinueUpdateRollback.html).
+
+### Maintenance and recovery
+
+Use the operator environment in [the Conda definition](environment.yaml).
+For an existing Marvain environment install the specified PostgreSQL 18.6
+package with Conda. This supplies TapDB's native backup and restore tools
+without replacing the workstation's other PostgreSQL installation.
+
+Run `marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" --profile "$OPERATOR_PROFILE" --region "$REGION" deployment maintenance-inputs`
+before maintenance. Save the JSON privately with the change record. It
+includes Aurora recovery times in UTC, the writer and parameter groups,
+enabled schedules, queue mappings, Lambda concurrency and responder count.
+A null concurrency means unreserved. Restoring it to zero would leave the
+function paused.
+
+With the operator's explicit AWS config and profile, select the source cluster
+in TapDB's provider snapshot settings and use `tapdb --config "$SOURCE_CONFIG" --json backup create --class provider-snapshot`.
+Preserve the receipt and pass its returned snapshot identifier to
+`marvain deployment await-snapshot --snapshot "$SNAPSHOT_ID"` using the same
+stack, profile and region. The RDS waiter reports when the asynchronous
+snapshot is available. Live snapshots do not contain later writes.
+
+Keep external recovery evidence. Quiesce producers and drain work before a
+final capture. `marvain deployment migration-backlog` reports the owning
+Marvain projection and outbox states together with approximate SQS counts.
+A quiet SQS queue alone does not establish that a record was written. Use the [TapDB migration procedure](https://github.com/Daylily-Informatics/daylily-tapdb/blob/16.0.0/docs/operator-migrations.md)
+for the logical backup, native fences and historical adoption. An Aurora
+major upgrade cannot be reverted in place. Restoring a snapshot creates a
+separate cluster. Keep the original protected and reconcile identifiers
+issued since that recovery point before resuming any writer. Restore only
+the consumers, schedules, responder count and entry points that were active
+in the maintenance record.
+
+Use `deployment maintenance-traffic --record "$RECORD" --phase close-ingress`
+to pause the producer schedules, responder, Hub and WebSocket entry points.
+Leave delivery enabled while outstanding work completes. After draining, use
+`--phase pause-consumers` to pause the dispatcher, queue mappings and other
+functions. Allow invocations already running to finish. Keep the original
+private record for both resumption phases. After an authorized recovery or
+successful cutover, run `--phase resume-consumers`, then `--phase open-ingress`.
+Restore a completed deployment only after its runtime bindings are ready.
+
+For an approved in-place major change, after the final recovery capture, use
+`deployment upgrade-aurora --cluster "$CLUSTER" --version-target "$VERSION" --cluster-parameter-group "$CLUSTER_GROUP" --instance-parameter-group "$INSTANCE_GROUP"`.
+Adding `--apply` submits the change immediately. Record the RDS request ID.
+Use RDS lifecycle events to follow the change. An accepted request does not
+establish the writer patch required by `tapdb aurora version`.
+Use `deployment await-upgrade` for the outcome. If RDS returns to the old
+version, use `deployment upgrade-events` and `deployment upgrade-diagnostics`
+to identify the cause before retrying. For a diagnosed memory shortfall,
+record the existing Serverless v2 range with `deployment aurora-capacity`
+and use the approved temporary range for the upgrade only. Restore the
+recorded range after the engine operation. The migration guide includes
+the capacity commands and the evidence for the Ohio instance.
+
 ## Implementation Status
 
 Current implementation status is generated from repository checks in
@@ -39,6 +309,45 @@ WebSocket entrypoints are covered separately:
 
 These are route-entry smoke/contract tests, not full behavioral proofs for every endpoint.
 
+### TapDB graph API
+
+Marvain mounts TapDB’s native DAG v2 routes directly on the Hub API. Use a Marvain
+Cognito access token in the `Authorization: Bearer` header. A signed-in browser
+can use its authenticated session. The API does not require opening the GUI.
+
+The API and mounted read-only GUI both require a deployment-wide graph grant.
+Set the SAM parameter `TapdbGraphReaderSubjects` to the comma-separated
+verified Cognito subjects approved to read across all agents in this pool.
+The empty value grants nobody access. Local GUI startup uses that same parameter.
+Standalone API processes read `MARVAIN_TAPDB_GRAPH_READER_SUBJECTS`.
+Email-domain admission and agent membership confer no graph permission.
+
+| GET route | Purpose |
+| --- | --- |
+| `/api/dag/manifest` | Discover the advertised contract and query limits. |
+| `/api/dag/v2/search?q=...` | Search visible records. |
+| `/api/dag/v2/object/{euid}` | Retrieve an exact persisted object. |
+| `/api/dag/v2/data?start_euid=...&depth=1` | Follow visible lineage from a returned identifier. |
+
+TapDB 16 binds each runtime login to its resolved configuration path. Hosted Hub
+and writer processes share a runtime login. Dot requires a separate login whose
+tenant scope includes its configured agent UUID. The operator owns schema changes
+and template seeding. An existing pre-11 database requires TapDB’s reviewed
+integrity adoption before schema apply. Existing template coordinates and external
+identifiers require an explicit data cutover before running the updated service.
+
+For local API startup set `MARVAIN_TAPDB_CONFIG_SOURCE=file` and
+`MARVAIN_TAPDB_CONFIG_PATH` to the absolute file bound to a local runtime
+principal. Keep operator credentials out of the runtime config.
+The former `initialize-prefixes` command has been retired. TapDB owns
+issuer registration during fresh schema application. On existing databases
+use its [preserved migration procedure](https://github.com/Daylily-Informatics/daylily-tapdb/blob/16.0.0/docs/operator-migrations.md)
+with the original issuance profile and a reviewed runtime binding.
+`marvain init tapdb` uses `MARVAIN_TAPDB_OPERATOR_CONFIG_PATH` on the
+operator host. For fresh databases only, the hosted builder command `marvain deployment initialize-canonical`
+accepts `--stage schema` or `--stage seed`. For Dot’s dedicated principal,
+pass `--dot-tenant-id` with its binding’s exact agent UUID.
+
 ## Repo layout
 
 - `template.yaml` — SAM/CloudFormation stack (Hub REST API, WebSocket API, Aurora Postgres Serverless v2 + Data API, SQS, S3, IAM)
@@ -53,7 +362,7 @@ These are route-entry smoke/contract tests, not full behavioral proofs for every
 
 ## Environment (Conda; primary)
 
-This repo uses a **Conda** env named `marvain` (Python **3.11**, matching the Lambda runtime in `template.yaml`).
+This repo uses a **Conda** env named `marvain` (Python **3.12**, matching the Lambda runtime).
 
 ```bash
 source ./activate
@@ -62,7 +371,10 @@ marvain doctor
 
 The activation script creates the `marvain` Conda environment from `environment.yaml` when it is missing and installs this checkout in editable mode.
 
-## Delete everything (reset) before reinstall/redeploy
+## Destructive reset for disposable installations only
+
+Skip this section on upgrades. Destroying the production stack can remove
+the database, Cognito identities and credentials.
 
 If you want a true “start over”, follow `QUICKSTART.md` (full workflow). The commands below are the same idea, but inlined here for convenience.
 
@@ -239,7 +551,7 @@ marvain gui start
 marvain gui
 ```
 
-Visit `http://localhost:8084/` — you'll be redirected to Cognito for login.
+Visit [https://localhost:8084/](https://localhost:8084/) to sign in through Marvain's Hosted UI.
 
 #### GUI Lifecycle Commands
 

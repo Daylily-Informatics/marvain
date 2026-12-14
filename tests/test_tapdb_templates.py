@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agent_hub.semantic_tapdb import TEMPLATE_CODES, validate_marvain_template_pack
+from agent_hub.semantic_tapdb import MARVAIN_TAPDB_ISSUANCE_PROFILE, TEMPLATE_CODES, validate_marvain_template_pack
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,12 +25,27 @@ def test_tapdb_base_schema_is_not_copied_into_marvain() -> None:
     assert core_config_dir.exists()
 
 
-def test_marvain_tapdb_registry_claims_mvn_for_marvain() -> None:
+def test_marvain_tapdb_registry_claims_mvn_prefix_for_marvain_domain() -> None:
     domain = json.loads((REPO_ROOT / "tapdb_templates/domain_code_registry.json").read_text(encoding="utf-8"))
     prefix = json.loads((REPO_ROOT / "tapdb_templates/prefix_ownership_registry.json").read_text(encoding="utf-8"))
 
-    assert domain["domains"]["MVN"]["name"] == "marvain"
-    assert prefix["ownership"]["MVN"]["MVN"]["issuer_app_code"] == "marvain"
+    assert domain["domains"]["V"]["name"] == "marvain"
+    assert prefix["ownership"]["V"]["MVN"]["issuer_app_code"] == "marvain"
+
+
+def test_marvain_tapdb_registry_is_accepted_by_tapdb_governance() -> None:
+    from daylily_tapdb.governance import GovernanceContext
+
+    ctx = GovernanceContext.load(
+        domain_code="V",
+        owner_repo_name="marvain",
+        issuance_profile=MARVAIN_TAPDB_ISSUANCE_PROFILE,
+        domain_registry_path=REPO_ROOT / "tapdb_templates/domain_code_registry.json",
+        prefix_ownership_registry_path=REPO_ROOT / "tapdb_templates/prefix_ownership_registry.json",
+    )
+
+    assert ctx.domain_code == "V"
+    assert ctx.require_prefix("MVN") == "marvain"
 
 
 def test_marvain_template_codes_cover_required_semantic_objects() -> None:
@@ -60,4 +75,4 @@ def test_marvain_template_codes_cover_required_semantic_objects() -> None:
     }
 
     assert required <= set(TEMPLATE_CODES)
-    assert all(code.startswith("MVN/") and code.endswith("/") for code in TEMPLATE_CODES.values())
+    assert all(code.startswith("marvain/") and code.endswith("/") for code in TEMPLATE_CODES.values())

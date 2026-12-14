@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 from agent_hub.semantic_lifecycle import LifecycleError, MarvainSemanticLifecycle
-from agent_hub.semantic_tapdb import InMemoryTapdbSemanticStore
+from fakes.semantic_tapdb import InMemoryTapdbSemanticStore
 
 
 def test_memory_lifecycle_records_evidence_candidate_commit_recall_and_tombstone() -> None:
@@ -43,7 +43,7 @@ def test_memory_lifecycle_rejects_memory_without_source_event_evidence() -> None
     store = InMemoryTapdbSemanticStore()
     lifecycle = MarvainSemanticLifecycle(store)
     evidence = store.create_object(
-        template_code="MVN/event/transcript/1.0/",
+        template_code="marvain/event/transcript/1.0/",
         name="bad-evidence",
         lifecycle_state="recorded",
         properties={},

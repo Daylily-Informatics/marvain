@@ -1,0 +1,1377 @@
+{
+  "schema": "marvain.route-behavior-manifest.v1",
+  "routes": [
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/artifacts/upload-intents",
+      "requirements": {"success": "required", "denial": "required", "validation": "required", "postcondition": "required"},
+      "tests": {
+        "success": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_upload_completion_and_get_have_persisted_postconditions",
+        "denial": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_routes_enforce_scope_validation_and_device_ownership",
+        "validation": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_routes_enforce_scope_validation_and_device_ownership",
+        "postcondition": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_upload_completion_and_get_have_persisted_postconditions"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/artifacts/{artifact_id}/complete",
+      "requirements": {"success": "required", "denial": "required", "validation": "required", "postcondition": "required"},
+      "tests": {
+        "success": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_upload_completion_and_get_have_persisted_postconditions",
+        "denial": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_routes_enforce_scope_validation_and_device_ownership",
+        "validation": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_routes_enforce_scope_validation_and_device_ownership",
+        "postcondition": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_upload_completion_and_get_have_persisted_postconditions"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/artifacts/{artifact_id}",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": {"status": "not_applicable", "reason": "The artifact detail read performs no durable mutation."}
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_upload_completion_and_get_have_persisted_postconditions",
+        "denial": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_routes_enforce_scope_validation_and_device_ownership",
+        "validation": "tests/test_route_behavior_api_artifacts_recognition.py::test_artifact_routes_enforce_scope_validation_and_device_ownership"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/recognition/observations",
+      "requirements": {"success": "required", "denial": "required", "validation": "required", "postcondition": "required"},
+      "tests": {
+        "success": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_observation_hypothesis_get_and_review_persist_lifecycle",
+        "denial": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_observation_denial_and_validation_leave_no_state",
+        "validation": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_observation_denial_and_validation_leave_no_state",
+        "postcondition": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_observation_hypothesis_get_and_review_persist_lifecycle"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/recognition/observations/{observation_id}/hypotheses",
+      "requirements": {"success": "required", "denial": "required", "validation": "required", "postcondition": "required"},
+      "tests": {
+        "success": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_observation_hypothesis_get_and_review_persist_lifecycle",
+        "denial": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_hypothesis_validation_has_no_persisted_side_effect",
+        "validation": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_hypothesis_validation_has_no_persisted_side_effect",
+        "postcondition": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_observation_hypothesis_get_and_review_persist_lifecycle"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/recognition/hypotheses/{hypothesis_id}",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": {"status": "not_applicable", "reason": "The hypothesis detail read performs no durable mutation."}
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_observation_hypothesis_get_and_review_persist_lifecycle",
+        "denial": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_hypothesis_get_and_review_require_admin_authorization",
+        "validation": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_hypothesis_get_and_review_require_admin_authorization"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/recognition/hypotheses/{hypothesis_id}/review",
+      "requirements": {"success": "required", "denial": "required", "validation": "required", "postcondition": "required"},
+      "tests": {
+        "success": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_observation_hypothesis_get_and_review_persist_lifecycle",
+        "denial": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_hypothesis_get_and_review_require_admin_authorization",
+        "validation": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_no_match_review_requires_explicit_retention",
+        "postcondition": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_observation_hypothesis_get_and_review_persist_lifecycle"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/recognition/workers/{worker_key}/heartbeat",
+      "requirements": {"success": "required", "denial": "required", "validation": "required", "postcondition": "required"},
+      "tests": {
+        "success": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_worker_heartbeat_persists_owning_evidence",
+        "denial": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_worker_heartbeat_rejects_unbound_or_invalid_evidence",
+        "validation": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_worker_heartbeat_rejects_unbound_or_invalid_evidence",
+        "postcondition": "tests/test_route_behavior_api_artifacts_recognition.py::test_recognition_worker_heartbeat_persists_owning_evidence"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/memories",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api_memory_live.py::test_v1_memory_create_success_and_persisted_readback",
+        "denial": "tests/test_route_behavior_api_memory_live.py::test_v1_memory_create_denies_non_worker_device",
+        "validation": "tests/test_route_behavior_api_memory_live.py::test_v1_memory_create_rejects_unclassified_content",
+        "postcondition": "tests/test_route_behavior_api_memory_live.py::test_v1_memory_create_success_and_persisted_readback"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/recall",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api_memory_live.py::test_v1_recall_success_returns_ranked_persisted_provenance",
+        "denial": "tests/test_route_behavior_api_memory_live.py::test_v1_recall_denies_cross_agent_device",
+        "validation": "tests/test_route_behavior_api_memory_live.py::test_v1_recall_rejects_empty_query",
+        "postcondition": "tests/test_route_behavior_api_memory_live.py::test_v1_recall_success_returns_ranked_persisted_provenance"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/livekit/token",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api_memory_live.py::test_v1_livekit_user_token_success_persists_session",
+        "denial": "tests/test_route_behavior_api_memory_live.py::test_v1_livekit_user_token_denies_non_member",
+        "validation": "tests/test_route_behavior_api_memory_live.py::test_v1_livekit_user_token_rejects_missing_space",
+        "postcondition": "tests/test_route_behavior_api_memory_live.py::test_v1_livekit_user_token_success_persists_session"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/livekit/device-token",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api_memory_live.py::test_v1_livekit_device_token_success_persists_stable_session",
+        "denial": "tests/test_route_behavior_api_memory_live.py::test_v1_livekit_device_token_denies_missing_scope",
+        "validation": "tests/test_route_behavior_api_memory_live.py::test_v1_livekit_device_token_rejects_ephemeral_mode",
+        "postcondition": "tests/test_route_behavior_api_memory_live.py::test_v1_livekit_device_token_success_persists_stable_session"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/events",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api_memory_live.py::test_v1_event_ingest_success_and_space_readback",
+        "denial": "tests/test_route_behavior_api_memory_live.py::test_v1_event_ingest_denies_missing_scope",
+        "validation": "tests/test_route_behavior_api_memory_live.py::test_v1_event_ingest_rejects_missing_type",
+        "postcondition": "tests/test_route_behavior_api_memory_live.py::test_v1_event_ingest_success_and_space_readback"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/spaces/{space_id}/events",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The limit is normalized to the supported range and does not reject valid requests."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The space event list performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api_memory_live.py::test_v1_event_ingest_success_and_space_readback",
+        "denial": "tests/test_route_behavior_api_memory_live.py::test_v1_space_events_denies_cross_agent_device"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/devices/heartbeat",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api_memory_live.py::test_v1_device_heartbeat_success_persists_metadata",
+        "denial": "tests/test_route_behavior_api_memory_live.py::test_v1_device_heartbeat_denies_missing_scope",
+        "validation": "tests/test_route_behavior_api_memory_live.py::test_v1_device_heartbeat_rejects_non_object_metadata",
+        "postcondition": "tests/test_route_behavior_api_memory_live.py::test_v1_device_heartbeat_success_persists_metadata"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/health",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "The service health route is intentionally public."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The health read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The health read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_health_success"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/spaces",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_create_space_success_and_readback",
+        "denial": "tests/test_route_behavior_api.py::test_api_create_space_denial",
+        "validation": "tests/test_route_behavior_api.py::test_api_create_space_validation",
+        "postcondition": "tests/test_route_behavior_api.py::test_api_create_space_success_and_readback"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/spaces/{space_id}",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "A syntactically valid space identifier fully defines this read."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The space detail read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_create_space_success_and_readback",
+        "denial": "tests/test_route_behavior_api.py::test_api_get_space_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "PATCH",
+      "path": "/v1/spaces/{space_id}",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_update_space_success_and_readback",
+        "denial": "tests/test_route_behavior_api.py::test_api_update_space_denial",
+        "validation": "tests/test_route_behavior_api.py::test_api_update_space_validation",
+        "postcondition": "tests/test_route_behavior_api.py::test_api_update_space_success_and_readback"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "DELETE",
+      "path": "/v1/spaces/{space_id}",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_delete_space_success_and_readback",
+        "denial": "tests/test_route_behavior_api.py::test_api_delete_space_denial",
+        "validation": "tests/test_route_behavior_api.py::test_api_delete_space_validation",
+        "postcondition": "tests/test_route_behavior_api.py::test_api_delete_space_success_and_readback"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/delegate/scopes",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "The delegation scope catalog is intentionally public."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The scope catalog read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The scope catalog read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_delegate_scopes_success"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/me",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The current-user read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The current-user read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_me_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_me_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/agents",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The agent list read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The agent list read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_agents_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_agents_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/agents",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_create_agent_success_and_readback",
+        "denial": "tests/test_route_behavior_api.py::test_api_create_agent_denial",
+        "validation": "tests/test_route_behavior_api.py::test_api_create_agent_validation",
+        "postcondition": "tests/test_route_behavior_api.py::test_api_create_agent_success_and_readback"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "PATCH",
+      "path": "/v1/agents/{agent_id}",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_patch_agent_success_and_readback",
+        "denial": "tests/test_route_behavior_api.py::test_api_patch_agent_denial",
+        "validation": "tests/test_route_behavior_api.py::test_api_patch_agent_validation",
+        "postcondition": "tests/test_route_behavior_api.py::test_api_patch_agent_success_and_readback"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/agents/{agent_id}/memberships",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "A syntactically valid agent identifier fully defines this read."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The membership list read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_memberships_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_memberships_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/agents/{agent_id}/people",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "A syntactically valid agent identifier fully defines this read."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The people list read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_people_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_people_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "POST",
+      "path": "/v1/agents/{agent_id}/people",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": "required",
+        "postcondition": "required"
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_create_person_success_and_readback",
+        "denial": "tests/test_route_behavior_api.py::test_api_create_person_denial",
+        "validation": "tests/test_route_behavior_api.py::test_api_create_person_validation",
+        "postcondition": "tests/test_route_behavior_api.py::test_api_create_person_success_and_readback"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/people/{person_id}",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "A syntactically valid person identifier fully defines this read."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The person read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_create_person_success_and_readback",
+        "denial": "tests/test_route_behavior_api.py::test_api_person_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/people/{person_id}/consent",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "A syntactically valid person identifier fully defines this read."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The consent list read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_consent_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_consent_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/agents/{agent_id}/tokens",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "A syntactically valid agent identifier fully defines this read."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The token list read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_agent_tokens_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_agent_tokens_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/tools",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The authenticated tool catalog read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The tool catalog read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_tools_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_tools_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/agents/{agent_id}/personas/default",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "A syntactically valid agent identifier fully defines this read."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The default persona read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_default_persona_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_default_persona_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/agents/{agent_id}/auto-approve-policies",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "A syntactically valid agent identifier fully defines this read."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The auto-approval policy read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_auto_approve_policies_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_auto_approve_policies_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/memories",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The bounded memory list read has no required user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The memory list read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_memories_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_memories_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/delegate/memories",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The focused proof supplies an authorized, syntactically valid space identifier."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The delegated memory read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_delegate_memories_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_delegate_memories_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/delegate/events",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The focused proof supplies an authorized, syntactically valid space identifier."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The delegated event read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_delegate_events_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_delegate_events_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/v1/delegate/spaces",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The delegated space list read has no required user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The delegated space read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_api.py::test_api_delegate_spaces_success",
+        "denial": "tests/test_route_behavior_api.py::test_api_delegate_spaces_denial"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/obs_services",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "The service observability manifest is intentionally public."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The service manifest read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The service manifest read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_service_manifest_success"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/api_health",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "The API observability projection is intentionally public."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The API health read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The API health read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_api_health_success"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/endpoint_health",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "The endpoint observability projection is intentionally public."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The focused proof uses the route's valid default pagination."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The endpoint health read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_endpoint_health_success"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/db_health",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "The measured database dependency projection is intentionally public."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The database health read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The database health read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_db_health_success"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/auth_health",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "The observed authentication dependency projection is intentionally public."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The authentication health read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The authentication health read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_auth_health_success"
+      }
+    },
+    {
+      "surface": "api",
+      "method": "GET",
+      "path": "/my_health",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The principal health read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The principal health read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_my_health_success",
+        "denial": "tests/test_route_behavior_gui.py::test_gui_my_health_denial"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/login",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "The login route is the public entry to browser authentication."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The login route creates server-owned state without user input."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The login redirect does not persist a signed-in principal."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_login_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/logged-out",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "The logged-out confirmation page is intentionally public."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The logged-out page read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The logged-out page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_logged_out_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/dashboard/kpi-strip",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The KPI partial read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The KPI partial read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_dashboard_kpi_success",
+        "denial": "tests/test_route_behavior_gui.py::test_gui_dashboard_kpi_denial"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/dashboard/activity-feed",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The activity partial read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The activity partial read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_dashboard_activity_success",
+        "denial": "tests/test_route_behavior_gui.py::test_gui_dashboard_activity_denial"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/dashboard/recent-actions",
+      "requirements": {
+        "success": "required",
+        "denial": "required",
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The action partial read has no user input to validate."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The action partial read performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_dashboard_actions_success",
+        "denial": "tests/test_route_behavior_gui.py::test_gui_dashboard_actions_denial"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The dashboard page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The dashboard page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_dashboard_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/agents",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The agents page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The agents page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_agents_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/people",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The people page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The people page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_people_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/locations",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The locations page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The locations page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_locations_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/spaces",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The spaces page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The spaces page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_spaces_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/devices",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The devices page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The devices page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_devices_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/sessions",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The sessions page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The sessions page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_sessions_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/live-session",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The live-session page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The live-session page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_live_session_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/memories",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The memories page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The memories page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_memories_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/recognition",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The recognition page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The recognition page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_recognition_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/actions",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The actions page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The actions page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_actions_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/actions/guide",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The action-guide page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The action-guide page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_action_guide_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/tools",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The tools page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The tools page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_tools_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/personas",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The personas page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The personas page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_personas_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/audit",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The audit page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The audit page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_audit_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/observability",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The observability page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The observability page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_observability_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/capabilities",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The capability page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The capability page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_capabilities_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/artifacts",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The artifacts page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The artifacts page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_artifacts_success"
+      }
+    },
+    {
+      "surface": "gui",
+      "method": "GET",
+      "path": "/profile",
+      "requirements": {
+        "success": "required",
+        "denial": {
+          "status": "not_applicable",
+          "reason": "Browser authentication denial is an external login redirect rather than a 401 or 403 response."
+        },
+        "validation": {
+          "status": "not_applicable",
+          "reason": "The profile page read has no request body or route parameter."
+        },
+        "postcondition": {
+          "status": "not_applicable",
+          "reason": "The profile page render performs no durable mutation."
+        }
+      },
+      "tests": {
+        "success": "tests/test_route_behavior_gui.py::test_gui_profile_success"
+      }
+    }
+  ]
+}

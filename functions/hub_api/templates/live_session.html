@@ -6,7 +6,7 @@
 <div class="page-header">
   <div>
     <h1 class="page-title"><i class="fas fa-video"></i> Live Session</h1>
-    <p class="text-muted">Operate the core V1 loop: room, participants, transcript, memory, recognition, actions, and worker state.</p>
+    <p class="text-muted">Type or speak to Marvain and listen to replies. The microphone stays off unless you enable it. Enabled media is retained under your space policy.</p>
   </div>
   <a class="btn btn-outline" href="{{ url_for('gui_sessions') }}"><i class="fas fa-comments"></i> Sessions</a>
 </div>
@@ -22,10 +22,11 @@
       <option value="">Select a space</option>
       {% for space in spaces %}
       <option value="{{ space.space_id }}" data-agent-id="{{ space.agent_id }}" {% if selected_space == space.space_id|string %}selected{% endif %}>
-        {{ space.agent_name }} / {{ space.name }} ({{ space.livekit_room_mode }})
+        {{ space.agent_name }} / {{ space.name }}
       </option>
       {% endfor %}
     </select>
+    <label class="mt-md"><input type="checkbox" id="join-mic" /> Turn microphone on when joining</label>
     <div class="mt-md">
       <button class="btn btn-primary" id="btn-join">Join</button>
       <button class="btn btn-outline" id="btn-leave" disabled>Leave</button>
@@ -33,8 +34,8 @@
   </div>
   <div class="card">
     <h3 class="card-title">Worker</h3>
-    <p><span class="badge badge-info">{{ worker.status }}</span></p>
-    <p class="text-muted">PID {{ worker.pid or "—" }}</p>
+    <p><span id="worker-live-state" class="badge badge-info">Waiting for session</span></p>
+    <p class="text-muted">The AWS responder joins when your session is ready.</p>
     <a class="btn btn-sm btn-outline" href="{{ url_for('gui_observability') }}">Runtime health</a>
   </div>
 	  <div class="card">
@@ -48,15 +49,67 @@
     <h3 class="card-title"><i class="fas fa-camera"></i> Live Media</h3>
     <span id="visual-state" class="badge badge-outline">Camera off</span>
   </div>
+  <h4 class="text-sm mb-sm">Media Devices</h4>
+  <div class="d-flex align-center gap-md flex-wrap mb-md">
+    <button class="btn btn-outline" id="btn-mic" disabled><i class="fas fa-microphone-slash"></i> Mic Off</button>
+    <button class="btn btn-outline" id="btn-camera" disabled><i class="fas fa-video"></i> Enable Camera</button>
+    <span id="mic-state" class="badge badge-outline">Mic idle</span>
+    <span id="speaker-state" class="badge badge-outline">No remote audio</span>
+    <span id="recording-state" class="badge badge-outline">Recording idle</span>
+    <button id="retry-recordings" class="btn btn-outline" hidden>Retry unsaved recordings</button>
+  </div>
+  <div class="grid grid-3 mb-md">
+    <div>
+      <label for="mic-select"><i class="fas fa-microphone"></i> Microphone</label>
+      <select id="mic-select">
+        <option value="">Default Microphone</option>
+      </select>
+    </div>
+    <div>
+      <label for="speaker-select"><i class="fas fa-volume-up"></i> Speaker</label>
+      <select id="speaker-select">
+        <option value="">Default Speaker</option>
+      </select>
+    </div>
+    <div>
+      <label for="cam-select"><i class="fas fa-video"></i> Camera</label>
+      <select id="cam-select">
+        <option value="">Default Camera</option>
+      </select>
+    </div>
+  </div>
+  <div class="mb-md">
+    <button class="btn btn-sm btn-outline" id="btn-refresh-devices"><i class="fas fa-sync-alt"></i> Refresh Devices</button>
+    <span id="device-hint" class="text-muted text-sm">Join a room to publish microphone audio. Speaker selection requires browser output-device support.</span>
+  </div>
   <div class="grid grid-2">
     <div>
-      <button class="btn btn-outline" id="btn-camera" disabled><i class="fas fa-video"></i> Enable Camera</button>
       <p class="text-muted mt-sm">Camera access is not treated as agent vision until the worker acknowledges a current visual observation.</p>
+      <div id="remote-media" class="lk-remote-media" aria-live="polite">
+        <em class="text-muted">Remote audio tracks will attach here.</em>
+      </div>
     </div>
     <div id="local-camera-preview" class="lk-video-container" style="min-height: 180px;">
       <em class="text-muted">No camera preview.</em>
     </div>
   </div>
+</div>
+
+<div class="card mb-lg">
+  <div class="card-header"><h3 class="card-title">Saved moments</h3>
+    <a id="moment-settings-link" class="btn btn-outline" href="{{ url_for('gui_saved_moments') }}" target="_blank" rel="noopener">Mode, grant & gallery</a></div>
+  <p id="moment-mode-status" role="status">Select a space to see its capture mode.</p>
+  <p class="text-muted">Save on request or a relevant event, only from an enabled camera. Silent clips start now; there is no look-back buffer. Session archival is separate.</p>
+  <label for="moment-reason">Reason for saving</label>
+  <input id="moment-reason" maxlength="1000" placeholder="What would you like to remember?">
+  <div class="mt-md">
+    <button id="moment-snapshot" class="btn btn-outline" type="button">Save snapshot</button>
+    <select id="moment-clip-length" aria-label="Clip length"><option value="3">3 seconds</option><option value="5" selected>5 seconds</option><option value="10">10 seconds</option></select>
+    <button id="moment-clip" class="btn btn-outline" type="button">Save silent clip</button>
+    <button id="moment-cancel" class="btn btn-outline" type="button" hidden>Cancel clip</button>
+    <button id="moment-mode-refresh" class="btn btn-outline" type="button">Refresh mode</button>
+  </div>
+  <p id="moment-capture-status" role="status" aria-live="polite">No saved-moment capture in progress.</p>
 </div>
 
 <div class="grid grid-2">
@@ -85,10 +138,110 @@ let room = null;
 let activeSession = null;
 let eventsTimer = null;
 let seenEvents = new Set();
+let localAudioTrack = null;
 let localVideoTrack = null;
 let pendingVisualAck = null;
 let latestVisualObservation = null;
+let selectedSpeakerId = '';
+let liveMomentScope = null;
+let momentBusy = false;
+let cancelMomentClip = null;
 const CAMERA_VISUAL_ACCESS_ERROR = 'camera_enabled_but_visual_analysis_unavailable';
+
+function momentScope() {
+  if (liveMomentScope) return {...liveMomentScope};
+  const selected = document.getElementById('space_id').selectedOptions[0];
+  if (!selected || !selected.value) throw new Error('Select a space first');
+  return {space_id:selected.value, agent_id:selected.dataset.agentId};
+}
+
+async function momentApi(path, options={}) {
+  const response = await fetch(Marvain.path(path), options);
+  const result = await response.json();
+  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Saved moment request failed: ' + response.status);
+  return result;
+}
+
+async function momentMode() {
+  const scope = momentScope();
+  document.getElementById('moment-settings-link').href = Marvain.path('/saved-moments?' + new URLSearchParams({space_id:scope.space_id}));
+  const data = await momentApi('/api/saved-moments/mode?' + new URLSearchParams(scope));
+  document.getElementById('moment-mode-status').textContent = data.privacy_mode ? 'Space privacy mode blocks saved moments.' :
+    'Mode: ' + data.mode.replaceAll('_', ' ') + (data.mode === 'off' ? '' : ' · ' + data.trigger.replaceAll('_', ' ') + ' · clips up to ' + data.max_clip_seconds + 's');
+  return data;
+}
+
+function clipFromCamera(native, seconds) {
+  const mime = 'video/webm;codecs=vp8';
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported(mime)) throw new Error('This browser does not support silent WebM clips');
+  return new Promise((resolve, reject) => {
+    const recorder = new MediaRecorder(new MediaStream([native]), {mimeType:mime, videoBitsPerSecond:800000});
+    const parts = [];
+    let failure = null, timer = null;
+    const cancel = () => {
+      failure = new Error('Clip cancelled; no saved moment was uploaded');
+      if (recorder.state !== 'inactive') recorder.stop();
+    };
+    const cleanup = () => {
+      clearTimeout(timer); native.removeEventListener('ended', cancel);
+      cancelMomentClip = null; document.getElementById('moment-cancel').hidden = true;
+    };
+    recorder.ondataavailable = event => { if (event.data.size) parts.push(event.data); };
+    recorder.onerror = event => {failure = event.error || new Error('Clip recording failed'); cleanup(); reject(failure);};
+    recorder.onstop = () => {cleanup(); if (failure) reject(failure); else resolve(new Blob(parts, {type:'video/webm'}));};
+    native.addEventListener('ended', cancel, {once:true});
+    cancelMomentClip = cancel; document.getElementById('moment-cancel').hidden = false;
+    try { recorder.start(); timer = setTimeout(() => {if (recorder.state !== 'inactive') recorder.stop();}, seconds * 1000); }
+    catch (error) {cleanup(); reject(error);}
+  });
+}
+
+async function saveCameraMoment({kind, trigger, reason, duration_seconds}) {
+  if (momentBusy) throw new Error('A saved-moment capture is already in progress');
+  if (!room || !activeSession || !localVideoTrack) throw new Error('Join a session and enable Camera first');
+  momentBusy = true;
+  const status = document.getElementById('moment-capture-status');
+  const cameraRoom = room, sessionId = activeSession, cameraTrack = localVideoTrack;
+  const native = cameraTrack.mediaStreamTrack;
+  const scope = momentScope();
+  const unchanged = () => room === cameraRoom && activeSession === sessionId && localVideoTrack === cameraTrack &&
+    cameraTrack.mediaStreamTrack === native && native.readyState === 'live';
+  try {
+    status.textContent = 'Checking the space capture grant…';
+    const request = {...scope, session_id:sessionId, kind, trigger, reason, duration_seconds};
+    const grant = await momentApi('/api/saved-moments/authorize', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(request)});
+    if (!unchanged()) throw new Error('Camera or session changed before capture');
+    const capturedAt = new Date().toISOString();
+    status.textContent = kind === 'clip' ? 'Recording a silent ' + duration_seconds + '-second clip…' : 'Capturing snapshot…';
+    const blob = kind === 'clip' ? await clipFromCamera(native, duration_seconds) : await captureCameraBlob();
+    if (!unchanged()) throw new Error('Camera or session changed; the moment was not uploaded');
+    if (!blob || !blob.size) throw new Error('Camera produced no media');
+    status.textContent = 'Saving moment…';
+    const form = new FormData();
+    Object.entries({...request, grant_id:grant.grant_id, captured_at:capturedAt}).forEach(([key,value]) => form.append(key, String(value)));
+    form.append('file', blob, kind === 'clip' ? 'moment.webm' : 'moment.jpg');
+    const receipt = await momentApi('/api/saved-moments', {method:'POST', body:form});
+    status.textContent = 'Saved ' + kind + ' · ' + receipt.moment_id + ' · ' + receipt.reason;
+    appendLog('lifecycle-log', status.textContent);
+    return {ok:true, ...receipt};
+  } catch (error) {status.textContent = error.message; throw error;}
+  finally {momentBusy = false;}
+}
+
+document.getElementById('moment-snapshot').addEventListener('click', () => saveCameraMoment({kind:'snapshot',trigger:'request',
+  reason:document.getElementById('moment-reason').value,duration_seconds:0}).catch(error => appendError(error.message)));
+document.getElementById('moment-clip').addEventListener('click', () => saveCameraMoment({kind:'clip',trigger:'request',
+  reason:document.getElementById('moment-reason').value,duration_seconds:Number(document.getElementById('moment-clip-length').value)}).catch(error => appendError(error.message)));
+document.getElementById('moment-cancel').addEventListener('click', () => {if (cancelMomentClip) cancelMomentClip();});
+document.getElementById('moment-mode-refresh').addEventListener('click', () => momentMode().catch(error => {
+  document.getElementById('moment-mode-status').textContent = error.message;
+}));
+document.getElementById('space_id').addEventListener('change', () => momentMode().catch(error => {
+  document.getElementById('moment-mode-status').textContent = error.message;
+}));
+if (document.getElementById('space_id').value) momentMode().catch(error => {
+  document.getElementById('moment-mode-status').textContent = error.message;
+});
 
 function appendLog(id, message, kind) {
   const el = document.getElementById(id);
@@ -104,6 +257,78 @@ function appendError(message) {
   appendLog('lifecycle-log', message, 'error');
 }
 
+let retainSessionMedia = false;
+const mediaRecorders = new Map();
+const unsavedSegments = new Map();
+let mediaUploads = Promise.resolve();
+let savedSegmentCount = 0;
+
+async function uploadSegment(segment) {
+  const form = new FormData();
+  for (const key of ['session_id', 'segment_id', 'recorder_id', 'sequence', 'source', 'captured_at']) {
+    form.append(key, String(segment[key]));
+  }
+  form.append('file', segment.blob, 'recording.webm');
+  const response = await fetch(Marvain.path('/api/session-media'), {method: 'POST', body: form});
+  if (!response.ok) {
+    const error = await response.json();
+    throw new Error(error.detail || 'Recording upload failed');
+  }
+  await response.json();
+  unsavedSegments.delete(segment.segment_id);
+  savedSegmentCount += 1;
+  setBadgeText('recording-state', savedSegmentCount + ' segments saved', 'success');
+  document.getElementById('retry-recordings').hidden = unsavedSegments.size === 0;
+}
+
+function queueSegment(segment) {
+  unsavedSegments.set(segment.segment_id, segment);
+  mediaUploads = mediaUploads.then(() => uploadSegment(segment)).catch(error => {
+    appendError(error.message + '. Keep this tab open and retry unsaved recordings.');
+    setBadgeText('recording-state', 'Recording upload needs attention', 'danger');
+    document.getElementById('retry-recordings').hidden = false;
+  });
+}
+
+function recordTrack(track, source) {
+  if (!retainSessionMedia || !activeSession || !track.mediaStreamTrack) return;
+  const native = track.mediaStreamTrack;
+  if (mediaRecorders.has(native.id)) return;
+  const mime = native.kind === 'video' ? 'video/webm;codecs=vp8' : 'audio/webm;codecs=opus';
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported(mime)) throw new Error('This browser cannot record the selected media format');
+  const recorder = new MediaRecorder(new MediaStream([native]), {mimeType: mime, videoBitsPerSecond: 1200000, audioBitsPerSecond: 64000});
+  const recorderId = crypto.randomUUID();
+  const sessionId = activeSession;
+  let sequence = 0;
+  recorder.ondataavailable = event => {
+    if (event.data.size) queueSegment({session_id: sessionId, segment_id: crypto.randomUUID(),
+      recorder_id: recorderId, sequence: sequence++, source, captured_at: new Date().toISOString(), blob: event.data});
+  };
+  recorder.onerror = event => appendError('Media recording failed: ' + String(event.error || event));
+  mediaRecorders.set(native.id, recorder);
+  recorder.start(5000);
+  setBadgeText('recording-state', 'Recording enabled media', 'info');
+}
+
+async function stopRecorders() {
+  const stopping = Array.from(mediaRecorders.values());
+  mediaRecorders.clear();
+  await Promise.all(stopping.map(recorder => new Promise(resolve => {
+    if (recorder.state === 'inactive') { resolve(); return; }
+    recorder.addEventListener('stop', resolve, {once: true});
+    recorder.stop();
+  })));
+  await mediaUploads;
+}
+
+document.getElementById('retry-recordings').addEventListener('click', async () => {
+  await mediaUploads;
+  for (const segment of Array.from(unsavedSegments.values())) queueSegment(segment);
+});
+window.addEventListener('beforeunload', event => {
+  if (room || unsavedSegments.size || momentBusy) { event.preventDefault(); event.returnValue = ''; }
+});
+
 function setVisualState(text, kind) {
   const el = document.getElementById('visual-state');
   el.textContent = text;
@@ -116,6 +341,209 @@ function livekitClient() {
   return lk;
 }
 
+function setBadgeText(id, text, kind) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'badge badge-' + (kind || 'outline');
+}
+
+function selectValue(id) {
+  const el = document.getElementById(id);
+  return el ? String(el.value || '') : '';
+}
+
+function preserveSelectValue(select, value) {
+  if (!select || !value) return;
+  for (let i = 0; i < select.options.length; i += 1) {
+    if (select.options[i].value === value) {
+      select.value = value;
+      return;
+    }
+  }
+}
+
+async function enumerateDevices(options) {
+  const requireAudio = !!(options && options.requireAudio);
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+    throw new Error('This browser does not expose media device enumeration');
+  }
+  if (requireAudio) {
+    let permissionStream = null;
+    try {
+      permissionStream = await navigator.mediaDevices.getUserMedia({audio: true});
+    } finally {
+      if (permissionStream) permissionStream.getTracks().forEach(track => track.stop());
+    }
+  }
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const micSelect = document.getElementById('mic-select');
+  const speakerSelect = document.getElementById('speaker-select');
+  const camSelect = document.getElementById('cam-select');
+  const currentMic = micSelect.value;
+  const currentSpeaker = speakerSelect.value || selectedSpeakerId;
+  const currentCam = camSelect.value;
+  micSelect.innerHTML = '<option value="">Default Microphone</option>';
+  speakerSelect.innerHTML = '<option value="">Default Speaker</option>';
+  camSelect.innerHTML = '<option value="">Default Camera</option>';
+  let micCount = 0;
+  let speakerCount = 0;
+  let camCount = 0;
+  devices.forEach(device => {
+    const option = document.createElement('option');
+    option.value = device.deviceId;
+    option.text = device.label || (device.kind + ' ' + device.deviceId.substring(0, 8));
+    if (device.kind === 'audioinput') {
+      micSelect.appendChild(option);
+      micCount += 1;
+    } else if (device.kind === 'audiooutput') {
+      speakerSelect.appendChild(option);
+      speakerCount += 1;
+    } else if (device.kind === 'videoinput') {
+      camSelect.appendChild(option);
+      camCount += 1;
+    }
+  });
+  preserveSelectValue(micSelect, currentMic);
+  preserveSelectValue(speakerSelect, currentSpeaker);
+  preserveSelectValue(camSelect, currentCam);
+  selectedSpeakerId = speakerSelect.value || '';
+  if (!('setSinkId' in HTMLAudioElement.prototype)) {
+    speakerSelect.disabled = true;
+    speakerSelect.title = 'Speaker selection is not supported in this browser. System default output will be used.';
+    setBadgeText('speaker-state', 'Default output only', 'warning');
+  }
+  document.getElementById('device-hint').textContent =
+    'Devices: ' + micCount + ' mics, ' + speakerCount + ' speakers, ' + camCount + ' cameras';
+}
+
+function applySelectedSpeaker(audioElement) {
+  if (!audioElement) return;
+  if (selectedSpeakerId && typeof audioElement.setSinkId !== 'undefined') {
+    audioElement.setSinkId(selectedSpeakerId).catch(error => {
+      appendError('Speaker switch failed: ' + error.message);
+      Marvain.showToast('error', 'Speaker Error', error.message);
+    });
+  }
+}
+
+async function changeSpeaker(deviceId) {
+  selectedSpeakerId = deviceId || '';
+  const audioElements = document.querySelectorAll('#remote-media audio');
+  let updated = 0;
+  for (let i = 0; i < audioElements.length; i += 1) {
+    const audio = audioElements[i];
+    if (typeof audio.setSinkId !== 'undefined') {
+      await audio.setSinkId(selectedSpeakerId);
+      updated += 1;
+    }
+  }
+  appendLog('lifecycle-log', 'Speaker set to ' + (selectedSpeakerId || 'default') + ' for ' + updated + ' remote audio tracks');
+}
+
+function remoteTrackId(track) {
+  return 'remote-track-' + String(track.sid || track.mediaStreamTrack && track.mediaStreamTrack.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '-');
+}
+
+function attachRemoteTrack(track, participant) {
+  if (!track) return;
+  const remoteMedia = document.getElementById('remote-media');
+  if (!remoteMedia) return;
+  const existing = document.getElementById(remoteTrackId(track));
+  if (existing) return;
+  if (remoteMedia.querySelector('em')) remoteMedia.innerHTML = '';
+  let el = null;
+  if (track.kind === 'audio') {
+    el = document.createElement('audio');
+    el.autoplay = true;
+    el.controls = false;
+    applySelectedSpeaker(el);
+    setBadgeText('speaker-state', 'Remote audio ready', 'success');
+  } else if (track.kind === 'video') {
+    el = document.createElement('video');
+    el.autoplay = true;
+    el.playsInline = true;
+    el.className = 'lk-remote-video';
+  }
+  if (!el) return;
+  el.id = remoteTrackId(track);
+  el.setAttribute('data-participant', participant ? participant.identity : 'remote');
+  track.attach(el);
+  remoteMedia.appendChild(el);
+  recordTrack(track, 'remote:' + (participant ? participant.identity : 'unknown'));
+  setBadgeText('worker-live-state', 'Session media connected', 'success');
+  appendLog('lifecycle-log', 'Attached ' + track.kind + ' from ' + (participant ? participant.identity : 'remote'));
+}
+
+function detachRemoteTrack(track) {
+  const el = track ? document.getElementById(remoteTrackId(track)) : null;
+  if (el) el.remove();
+  if (!document.querySelector('#remote-media audio')) {
+    setBadgeText('speaker-state', 'No remote audio', 'outline');
+  }
+}
+
+function removeParticipantMedia(participant) {
+  const remoteMedia = document.getElementById('remote-media');
+  if (!remoteMedia || !participant) return;
+  Array.from(remoteMedia.querySelectorAll('[data-participant]')).forEach(el => {
+    if (el.getAttribute('data-participant') === participant.identity) el.remove();
+  });
+  if (!document.querySelector('#remote-media audio')) {
+    setBadgeText('speaker-state', 'No remote audio', 'outline');
+  }
+}
+
+function wireExistingRemoteTracks() {
+  if (!room || !room.remoteParticipants) return;
+  room.remoteParticipants.forEach(participant => {
+    const publications = participant.trackPublications || participant.tracks || new Map();
+    publications.forEach(pub => {
+      if (pub && pub.track && pub.isSubscribed !== false) attachRemoteTrack(pub.track, participant);
+    });
+  });
+}
+
+async function publishMicrophone() {
+  if (!room) throw new Error('Join a live session before enabling microphone');
+  if (localAudioTrack) return;
+  const lk = livekitClient();
+  const deviceId = selectValue('mic-select');
+  const options = deviceId ? {deviceId: deviceId} : {};
+  localAudioTrack = await lk.createLocalAudioTrack(options);
+  await room.localParticipant.publishTrack(localAudioTrack);
+  recordTrack(localAudioTrack, 'microphone');
+  document.getElementById('btn-mic').innerHTML = '<i class="fas fa-microphone"></i> Mic On';
+  setBadgeText('mic-state', 'Mic published', 'success');
+  appendLog('lifecycle-log', 'Microphone published from ' + (deviceId || 'default'));
+}
+
+function stopMicrophone() {
+  if (localAudioTrack) {
+    try { room && room.localParticipant && room.localParticipant.unpublishTrack(localAudioTrack); } catch (e) {}
+    try { localAudioTrack.stop(); } catch (e) {}
+    try { localAudioTrack.detach().forEach(el => el.remove()); } catch (e) {}
+  }
+  localAudioTrack = null;
+  document.getElementById('btn-mic').innerHTML = '<i class="fas fa-microphone-slash"></i> Mic Off';
+  setBadgeText('mic-state', 'Mic off', 'outline');
+}
+
+async function changeMicrophone(deviceId) {
+  if (!room || !localAudioTrack) return;
+  await room.switchActiveDevice('audioinput', deviceId || 'default');
+  appendLog('lifecycle-log', 'Microphone switched to ' + (deviceId || 'default'));
+}
+
+async function changeCamera(deviceId) {
+  if (!room || !localVideoTrack) return;
+  if (cancelMomentClip) cancelMomentClip();
+  setVisualState('Switching camera', 'info');
+  await room.switchActiveDevice('videoinput', deviceId || 'default');
+  appendLog('lifecycle-log', 'Camera switched to ' + (deviceId || 'default'));
+  await publishCurrentVisualObservation();
+}
+
 async function joinLiveSession() {
   if (configError) throw new Error(configError);
   const spaceId = document.getElementById('space_id').value;
@@ -123,29 +551,180 @@ async function joinLiveSession() {
     Marvain.showToast('warning', 'Space required', 'Select a space first');
     return;
   }
-  const resp = await fetch(tokenUrl, {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({space_id: spaceId})
-  });
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to mint LiveKit token');
+  if (room) throw new Error('Leave the current session before joining again');
+  const startWithMicrophone = document.getElementById('join-mic').checked;
+  document.getElementById('btn-join').disabled = true;
+  let data;
+  let pendingSession = null;
+  try {
+    do {
+      const resp = await fetch(tokenUrl, {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({space_id: spaceId, session_id: pendingSession})});
+      data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || 'Session preparation failed');
+      if (resp.status !== 202) break;
+      pendingSession = data.session_id;
+      setBadgeText('worker-live-state', 'Preparing session memory', 'info');
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    } while (true);
+  } catch (error) {
+    document.getElementById('btn-join').disabled = false;
+    throw error;
   }
-  const data = await resp.json();
+  retainSessionMedia = data.record_media === true;
+  await enumerateDevices({requireAudio: startWithMicrophone});
   document.getElementById('session-info').innerHTML =
     '<div><strong>Session</strong> <code>' + (data.session_id || '—') + '</code></div>' +
     '<div><strong>Room</strong> <code>' + data.room + '</code></div>';
   activeSession = data.session_id || null;
+  const selectedSpace = document.getElementById('space_id').selectedOptions[0];
+  liveMomentScope = {space_id:spaceId, agent_id:selectedSpace.dataset.agentId};
+  document.getElementById('space_id').disabled = true;
   appendLog('lifecycle-log', 'Minted LiveKit token for room ' + data.room);
 
   const lk = livekitClient();
   room = new lk.Room({adaptiveStream: true, dynacast: true});
+  const cameraRoom = room;
+  const cameraSession = activeSession;
+  cameraRoom.localParticipant.registerRpcMethod('marvain.saved_moments', async function(data) {
+    const caller = cameraRoom.remoteParticipants.get(data.callerIdentity);
+    if (!caller || caller.isAgent !== true) return JSON.stringify({ok:false, error:'capture_requires_session_agent'});
+    try {
+      const request = JSON.parse(data.payload);
+      if (room !== cameraRoom || activeSession !== cameraSession || request.session_id !== cameraSession) {
+        return JSON.stringify({ok:false, error:'stale_session'});
+      }
+      if (request.operation === 'mode') return JSON.stringify({ok:true, ...await momentMode()});
+      if (request.operation === 'list') {
+        const result = await momentApi('/api/saved-moments?' + new URLSearchParams({...momentScope(), include_media:'false'}));
+        // LiveKit RPC responses are bounded; the gallery exposes the longer list and full reasons.
+        return JSON.stringify({ok:true, moments:result.moments.slice(0,8).map(item => ({...item, reason:item.reason.slice(0,500)})),
+          scope:'Latest 8 authorized saved moments in this space; reasons limited to 500 characters. Full records are in the gallery.'});
+      }
+      if (request.operation === 'save') return JSON.stringify(await saveCameraMoment(request));
+      return JSON.stringify({ok:false, error:'unknown_saved_moment_operation'});
+    } catch (error) {return JSON.stringify({ok:false, error:error.message});}
+  });
+  cameraRoom.localParticipant.registerRpcMethod('marvain.camera_frame', async function(data) {
+    const caller = cameraRoom.remoteParticipants.get(data.callerIdentity);
+    if (!caller || caller.isAgent !== true) {
+      return JSON.stringify({ok: false, error: 'camera_request_requires_agent'});
+    }
+    const request = JSON.parse(data.payload);
+    if (room !== cameraRoom || activeSession !== cameraSession || request.session_id !== cameraSession) {
+      return JSON.stringify({ok: false, error: 'stale_session'});
+    }
+    const cameraTrack = localVideoTrack;
+    if (!cameraTrack) return JSON.stringify({ok: false, error: 'camera_is_off'});
+    const blob = await captureCameraBlob();
+    const capturedAt = new Date().toISOString();
+    if (!blob) throw new Error('Camera produced an empty frame');
+    const upload = await uploadVisualFrame(blob);
+    if (room !== cameraRoom || activeSession !== cameraSession || localVideoTrack !== cameraTrack) {
+      return JSON.stringify({ok: false, error: 'camera_or_session_changed'});
+    }
+    appendLog('lifecycle-log', 'Sent a fresh camera frame for the agent’s visual question');
+    return JSON.stringify({
+      ok: true, session_id: cameraSession, artifact_uri: upload.uri, captured_at: capturedAt
+    });
+  });
+  cameraRoom.localParticipant.registerRpcMethod('marvain.recognize_face', async function(data) {
+    const caller = cameraRoom.remoteParticipants.get(data.callerIdentity);
+    if (!caller || caller.isAgent !== true) {
+      return JSON.stringify({ok: false, error: 'face_request_requires_agent'});
+    }
+    const request = JSON.parse(data.payload);
+    if (room !== cameraRoom || activeSession !== cameraSession || request.session_id !== cameraSession) {
+      return JSON.stringify({ok: false, error: 'stale_session'});
+    }
+    const cameraTrack = localVideoTrack;
+    if (!cameraTrack) return JSON.stringify({ok: false, error: 'camera_is_off'});
+    const blob = await captureCameraBlob();
+    if (!blob) throw new Error('Camera produced an empty frame');
+    const selected = document.getElementById('space_id').selectedOptions[0];
+    const form = new FormData();
+    form.append('agent_id', selected.getAttribute('data-agent-id'));
+    form.append('space_id', selected.value);
+    form.append('session_id', cameraSession);
+    form.append('modality', 'face');
+    form.append('file', blob, 'live-face.jpg');
+    const response = await fetch(Marvain.path('/api/recognition/captures'), {method: 'POST', body: form});
+    const result = await response.json();
+    if (!response.ok) return JSON.stringify({ok: false, error: result.detail || 'Face recognition failed'});
+    if (room !== cameraRoom || activeSession !== cameraSession || localVideoTrack !== cameraTrack) {
+      return JSON.stringify({ok: false, error: 'camera_or_session_changed'});
+    }
+    const label = result.candidate_person ? result.candidate_person.display_name : result.result;
+    appendLog('lifecycle-log', 'Fresh face comparison: ' + label);
+    return JSON.stringify({ok: true, ...result});
+  });
+  cameraRoom.localParticipant.registerRpcMethod('marvain.recognize_dogs', async function(data) {
+    const caller = cameraRoom.remoteParticipants.get(data.callerIdentity);
+    if (!caller || caller.isAgent !== true) return JSON.stringify({ok:false, error:'dog_request_requires_agent'});
+    const request = JSON.parse(data.payload);
+    if (room !== cameraRoom || activeSession !== cameraSession || request.session_id !== cameraSession) {
+      return JSON.stringify({ok:false, error:'stale_session'});
+    }
+    const cameraTrack = localVideoTrack;
+    if (!cameraTrack) return JSON.stringify({ok:false, error:'camera_is_off'});
+    const blob = await captureCameraBlob();
+    if (!blob) throw new Error('Camera produced an empty frame');
+    const selected = document.getElementById('space_id').selectedOptions[0];
+    const form = new FormData();
+    form.append('agent_id', selected.getAttribute('data-agent-id'));
+    form.append('space_id', selected.value);
+    form.append('session_id', cameraSession);
+    form.append('file', blob, 'live-dogs.jpg');
+    const response = await fetch(Marvain.path('/api/dogs/captures'), {method:'POST', body:form});
+    const receipt = await response.json();
+    if (!response.ok) return JSON.stringify({ok:false, error:receipt.detail || 'Dog photo upload failed'});
+    appendLog('lifecycle-log', 'Dog camera photo saved; recognition is processing');
+    const scope = {agent_id:selected.getAttribute('data-agent-id'), space_id:selected.value};
+    let processing;
+    do {
+      if (room !== cameraRoom || activeSession !== cameraSession || localVideoTrack !== cameraTrack) {
+        return JSON.stringify({ok:false, error:'camera_or_session_changed'});
+      }
+      const progress = await fetch(Marvain.path('/api/dogs/photos/' + encodeURIComponent(receipt.photo_id) + '?' + new URLSearchParams(scope)));
+      processing = await progress.json();
+      if (!progress.ok) return JSON.stringify({ok:false, error:processing.detail || 'Could not read dog processing status'});
+      if (processing.status === 'processing') await new Promise(resolve => setTimeout(resolve, 3000));
+    } while (processing.status === 'processing');
+    if (processing.status !== 'complete') return JSON.stringify({ok:false, error:processing.message});
+    if (room !== cameraRoom || activeSession !== cameraSession || localVideoTrack !== cameraTrack) {
+      return JSON.stringify({ok:false, error:'camera_or_session_changed'});
+    }
+    const comparison = await fetch(Marvain.path('/api/dogs/captures/' + encodeURIComponent(receipt.photo_id) + '/result'), {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({...scope, session_id:cameraSession})});
+    const result = await comparison.json();
+    if (!comparison.ok) return JSON.stringify({ok:false, error:result.detail || 'Dog comparison failed'});
+    if (room !== cameraRoom || activeSession !== cameraSession || localVideoTrack !== cameraTrack) {
+      return JSON.stringify({ok:false, error:'camera_or_session_changed'});
+    }
+    const labels = result.dogs.map(dog => dog.candidate ? 'possible match to ' + dog.candidate.display_name : dog.result);
+    appendLog('lifecycle-log', 'Fresh dog comparison: ' + (labels.join('; ') || 'no dog detected'));
+    return JSON.stringify({ok:true, ...result});
+  });
   room.on(lk.RoomEvent.Disconnected, function(reason) {
+    if (cancelMomentClip) cancelMomentClip();
     appendLog('lifecycle-log', 'LiveKit disconnected' + (reason ? ': ' + reason : ''));
   });
   room.on(lk.RoomEvent.ParticipantConnected, function(participant) {
     appendLog('lifecycle-log', 'Participant joined ' + participant.identity);
+  });
+  room.on(lk.RoomEvent.ParticipantDisconnected, function(participant) {
+    appendLog('lifecycle-log', 'Participant left ' + participant.identity);
+    removeParticipantMedia(participant);
+  });
+  room.on(lk.RoomEvent.TrackSubscribed, function(track, pub, participant) {
+    attachRemoteTrack(track, participant);
+  });
+  room.on(lk.RoomEvent.TrackUnsubscribed, function(track) {
+    detachRemoteTrack(track);
+  });
+  room.on(lk.RoomEvent.ActiveSpeakersChanged, function(speakers) {
+    const hasRemoteSpeaker = speakers.some(participant => participant !== room.localParticipant);
+    if (hasRemoteSpeaker) setBadgeText('speaker-state', 'Agent speaking', 'success');
   });
 	  room.on(lk.RoomEvent.DataReceived, function(payload, participant) {
 	    let text = '';
@@ -162,38 +741,86 @@ async function joinLiveSession() {
     }
     appendLog('transcript-log', (participant ? participant.identity : 'room') + ': ' + text);
   });
+  setBadgeText('worker-live-state', 'Waiting for responder', 'info');
   await room.connect(data.url, data.token);
   appendLog('lifecycle-log', 'Joined LiveKit room ' + data.room);
-  const audioTrack = await lk.createLocalAudioTrack();
-  await room.localParticipant.publishTrack(audioTrack);
-  appendLog('lifecycle-log', 'Microphone published');
+  wireExistingRemoteTracks();
+  if (startWithMicrophone) await publishMicrophone();
+  else stopMicrophone();
 
 	  document.getElementById('btn-send-chat').disabled = false;
 	  document.getElementById('btn-leave').disabled = false;
+  document.getElementById('btn-mic').disabled = false;
 	  document.getElementById('btn-camera').disabled = false;
 	  startEventPolling();
 	}
 
-function leaveLiveSession() {
+async function leaveLiveSession() {
+  if (cancelMomentClip) cancelMomentClip();
+  document.getElementById('btn-leave').disabled = true;
+  const finalRecordings = stopRecorders();
   if (eventsTimer) window.clearInterval(eventsTimer);
   eventsTimer = null;
   seenEvents = new Set();
   if (room) room.disconnect();
   room = null;
   activeSession = null;
+  liveMomentScope = null;
+  document.getElementById('space_id').disabled = false;
+  stopMicrophone();
+  const remoteMedia = document.getElementById('remote-media');
+  if (remoteMedia) remoteMedia.innerHTML = '<em class="text-muted">Remote audio tracks will attach here.</em>';
 	  document.getElementById('btn-send-chat').disabled = true;
 	  document.getElementById('btn-leave').disabled = true;
+  document.getElementById('btn-mic').disabled = true;
 	  document.getElementById('btn-camera').disabled = true;
 	  stopCamera();
-	  appendLog('lifecycle-log', 'Left live session');
+  setBadgeText('worker-live-state', 'Disconnected', 'outline');
+  appendLog('lifecycle-log', 'Left live session; final recording uploads continue in this tab');
+  document.getElementById('btn-join').disabled = false;
+	  await finalRecordings;
 	}
+
+function cameraVideoHasFrame(video) {
+  return !!(video && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth && video.videoHeight);
+}
+
+function waitForCameraFrame(video, timeoutMs) {
+  const deadlineMs = Number(timeoutMs || 8000);
+  if (cameraVideoHasFrame(video)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let rafId = null;
+    let done = false;
+    const startedAt = Date.now();
+    const cleanup = () => {
+      done = true;
+      ['loadedmetadata', 'loadeddata', 'canplay', 'playing'].forEach(name => video.removeEventListener(name, check));
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+    const check = () => {
+      if (done) return;
+      if (cameraVideoHasFrame(video)) {
+        cleanup();
+        resolve();
+        return;
+      }
+      if (Date.now() - startedAt >= deadlineMs) {
+        cleanup();
+        reject(new Error('Camera is enabled, but the browser did not produce a current frame for the agent'));
+        return;
+      }
+      rafId = window.requestAnimationFrame(check);
+    };
+    ['loadedmetadata', 'loadeddata', 'canplay', 'playing'].forEach(name => video.addEventListener(name, check));
+    check();
+  });
+}
 
 async function captureCameraBlob() {
   const preview = document.getElementById('local-camera-preview');
   const video = preview ? preview.querySelector('video') : null;
-  if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
-    throw new Error('Camera is enabled, but no current frame is available for the agent');
-  }
+  if (!video) throw new Error('Camera is enabled, but no camera preview is available for the agent');
+  await waitForCameraFrame(video);
   const canvas = document.createElement('canvas');
   canvas.width = Math.min(video.videoWidth, 1280);
   canvas.height = Math.round(video.videoHeight * (canvas.width / video.videoWidth));
@@ -210,7 +837,7 @@ async function uploadVisualFrame(blob) {
   form.append('purpose', 'visual');
   form.append('agent_id', agentId);
   form.append('file', blob, 'live-session-frame.jpg');
-  const resp = await fetch('/api/artifacts/upload', {method: 'POST', body: form});
+  const resp = await fetch(Marvain.path('/api/artifacts/upload'), {method: 'POST', body: form});
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
     throw new Error(err.detail || 'Visual frame upload failed');
@@ -269,15 +896,23 @@ async function enableCamera() {
   if (!room) throw new Error('Join a live session before enabling camera');
   const lk = livekitClient();
   setVisualState('Checking camera', 'info');
-  localVideoTrack = await lk.createLocalVideoTrack();
+  const deviceId = selectValue('cam-select');
+  const options = deviceId ? {deviceId: deviceId} : {};
+  localVideoTrack = await lk.createLocalVideoTrack(options);
   await room.localParticipant.publishTrack(localVideoTrack);
+  recordTrack(localVideoTrack, 'camera');
   const preview = document.getElementById('local-camera-preview');
   preview.innerHTML = '';
   const video = localVideoTrack.attach();
   video.autoplay = true;
+  video.muted = true;
   video.playsInline = true;
   preview.appendChild(video);
+  setVisualState('Waiting for camera frame', 'info');
+  try { await video.play(); } catch (e) {}
+  await waitForCameraFrame(video);
   try {
+    await enumerateDevices({requireAudio: false});
     await publishCurrentVisualObservation();
     document.getElementById('btn-camera').innerHTML = '<i class="fas fa-video-slash"></i> Disable Camera';
   } catch (error) {
@@ -288,6 +923,7 @@ async function enableCamera() {
 }
 
 function stopCamera() {
+  if (cancelMomentClip) cancelMomentClip();
   if (pendingVisualAck) {
     window.clearTimeout(pendingVisualAck.timer);
     pendingVisualAck = null;
@@ -316,6 +952,17 @@ function eventText(event) {
 function renderSessionEvent(event) {
   if (!event || !event.event_id || seenEvents.has(event.event_id)) return;
   seenEvents.add(event.event_id);
+  const payload = event.payload || {};
+  if (event.type === 'worker.health') {
+    const states = {starting: ['Responder starting', 'info'], ready: ['Responder ready', 'success'],
+      closing: ['Responder closing', 'outline'], failed: ['Responder failed', 'danger']};
+    const status = states[payload.state];
+    if (status) setBadgeText('worker-live-state', status[0], status[1]);
+  }
+  if (event.type === 'session.state_transition' && payload.to_state === 'failed') {
+    setBadgeText('worker-live-state', 'Responder failed — leave and rejoin', 'danger');
+    appendError('Session failed: ' + payload.reason);
+  }
   const target = String(event.type || '').includes('chat') || String(event.type || '').includes('transcript')
     ? 'transcript-log'
     : 'lifecycle-log';
@@ -325,7 +972,7 @@ function renderSessionEvent(event) {
 
 async function refreshEvents() {
   if (!activeSession) return;
-  const resp = await fetch('/api/live-session/' + encodeURIComponent(activeSession) + '/events');
+  const resp = await fetch(Marvain.path('/api/live-session/' + encodeURIComponent(activeSession) + '/events'));
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
     throw new Error(err.detail || 'Failed to fetch session events');
@@ -348,7 +995,7 @@ async function sendChat() {
   const text = input.value.trim();
   if (!text) return;
   input.value = '';
-  const resp = await fetch('/api/live-session/' + encodeURIComponent(activeSession) + '/chat', {
+  const resp = await fetch(Marvain.path('/api/live-session/' + encodeURIComponent(activeSession) + '/chat'), {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({text: text})
@@ -365,8 +1012,17 @@ async function sendChat() {
   }
 }
 
-document.getElementById('btn-join').addEventListener('click', () => joinLiveSession().catch(e => { appendError(e.message); Marvain.showToast('error', 'Live Session', e.message); }));
+document.getElementById('btn-join').addEventListener('click', () => joinLiveSession().catch(e => {
+  if (!room) document.getElementById('btn-join').disabled = false;
+  appendError(e.message); Marvain.showToast('error', 'Live Session', e.message);
+}));
 document.getElementById('btn-leave').addEventListener('click', leaveLiveSession);
+document.getElementById('btn-mic').addEventListener('click', () => {
+  (localAudioTrack ? Promise.resolve(stopMicrophone()) : publishMicrophone()).catch(e => {
+    appendError(e.message);
+    Marvain.showToast('error', 'Microphone unavailable', e.message);
+  });
+});
 document.getElementById('btn-send-chat').addEventListener('click', () => sendChat().catch(e => { appendError(e.message); Marvain.showToast('error', 'Live Session', e.message); }));
 document.getElementById('chat-input').addEventListener('keypress', e => { if (e.key === 'Enter') sendChat().catch(err => { appendError(err.message); Marvain.showToast('error', 'Live Session', err.message); }); });
 document.getElementById('btn-camera').addEventListener('click', () => {
@@ -376,21 +1032,53 @@ document.getElementById('btn-camera').addEventListener('click', () => {
     Marvain.showToast('error', 'Camera unavailable', e.message);
   });
 });
+document.getElementById('btn-refresh-devices').addEventListener('click', () => {
+  enumerateDevices({requireAudio: false}).then(() => {
+    Marvain.showToast('info', 'Devices', 'Device list refreshed');
+  }).catch(e => {
+    appendError(e.message);
+    Marvain.showToast('error', 'Device Error', e.message);
+  });
+});
+document.getElementById('mic-select').addEventListener('change', e => {
+  changeMicrophone(e.target.value).catch(error => {
+    appendError(error.message);
+    Marvain.showToast('error', 'Microphone Error', error.message);
+  });
+});
+document.getElementById('speaker-select').addEventListener('change', e => {
+  changeSpeaker(e.target.value).catch(error => {
+    appendError(error.message);
+    Marvain.showToast('error', 'Speaker Error', error.message);
+  });
+});
+document.getElementById('cam-select').addEventListener('change', e => {
+  changeCamera(e.target.value).catch(error => {
+    appendError(error.message);
+    Marvain.showToast('error', 'Camera Error', error.message);
+  });
+});
 
-Marvain.wsOn('message', function(msg) {
-  if (!msg || !msg.type) return;
-  const type = String(msg.type);
-  const payload = msg.payload || {};
-  const event = payload.event || {};
-  if (event.session_id && activeSession && event.session_id !== activeSession) return;
-  if (event.event_id) {
-    renderSessionEvent(event);
-    return;
-  }
-  if (type.includes('transcript') || type.includes('chat')) appendLog('transcript-log', type);
-  if (type.includes('memory') || type.includes('recognition') || type.includes('action') || type.includes('presence')) {
-    appendLog('lifecycle-log', type);
-  }
+document.addEventListener('DOMContentLoaded', function() {
+  window.Marvain.wsOn('message', function(msg) {
+    if (!msg || !msg.type) return;
+    const type = String(msg.type);
+    const payload = msg.payload || {};
+    const event = payload.event || {};
+    if (event.session_id && activeSession && event.session_id !== activeSession) return;
+    if (event.event_id) {
+      renderSessionEvent(event);
+      return;
+    }
+    if (type.includes('transcript') || type.includes('chat')) appendLog('transcript-log', type);
+    if (type.includes('memory') || type.includes('recognition') || type.includes('action') || type.includes('presence')) {
+      appendLog('lifecycle-log', type);
+    }
+  });
+}, {once: true});
+
+enumerateDevices({requireAudio: false}).catch(e => {
+  document.getElementById('device-hint').textContent = 'Device enumeration unavailable: ' + e.message;
 });
 </script>
 {% endblock %}

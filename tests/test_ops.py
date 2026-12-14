@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,9 +14,9 @@ from marvain_cli.ops import (
     GUI_DEFAULT_PORT,
     GUI_LOG_FILENAME,
     GUI_PID_FILENAME,
+    MARVAIN_PROJECT_TAG,
     Ctx,
-    _cluster_identifier_from_arn,
-    _ensure_tapdb_runtime_config,
+    _tapdb_runtime_config,
     _get_gui_log_file,
     _get_gui_pid_file,
     _get_user_pool_id,
@@ -28,6 +29,7 @@ from marvain_cli.ops import (
     bootstrap,
     cognito_create_user,
     examples_create,
+    finalize_agent_worker_deployment,
     gui_logs,
     gui_restart,
     gui_start,
@@ -35,17 +37,541 @@ from marvain_cli.ops import (
     gui_stop,
     hub_claim_first_owner,
     init_db,
+    prepare_agent_worker_deployment,
+    publish_agent_worker_image,
+    sam_deploy,
     sam_logs,
 )
 
+OPENAI_SECRET_ARN = "arn:aws:secretsmanager:us-west-1:123456789012:secret:openai"
+LIVEKIT_SECRET_ARN = "arn:aws:secretsmanager:us-west-1:123456789012:secret:livekit"
+
 
 class TestOps(unittest.TestCase):
+    @staticmethod
+    def _deploy_ctx(parameter_overrides: dict[str, object]) -> Ctx:
+        raw = {
+            "sam": {
+                "template": "template.yaml",
+                "s3_bucket": "marvain-test-packaging-bucket",
+                "capabilities": ["CAPABILITY_IAM"],
+                "parameter_overrides": {
+                    "OperationalDbSecretArn": "arn:aws:secretsmanager:us-west-1:123456789012:secret:operational",
+                    "TapdbRuntimeSecretArn": "arn:aws:secretsmanager:us-west-1:123456789012:secret:tapdb",
+                    "TapdbRuntimeUsername": "test_runtime",
+                    "RecognitionImageUri": "123456789012.dkr.ecr.us-west-1.amazonaws.com/recognition@sha256:" + "b" * 64,
+                    "RecognitionAgentId": "test-agent",
+                    **parameter_overrides,
+                },
+            }
+        }
+        return Ctx(
+            config_path=Path("/tmp/marvain.yaml"),
+            cfg={"envs": {"dev": raw}},
+            env=ResolvedEnv(env="dev", aws_profile="p", aws_region="r", stack_name="s", raw=raw),
+        )
+
+    @staticmethod
+    def _existing_worker_ctx() -> Ctx:
+        image_uri = "123456789012.dkr.ecr.us-west-1.amazonaws.com/marvain-agent@sha256:" + "a" * 64
+        return TestOps._deploy_ctx(
+            {
+                "LiveKitUrl": "wss://livekit.example.test",
+                "ArtifactCorsAllowedOrigins": "https://localhost:8084",
+                "OpenAICredentialsSecretArn": OPENAI_SECRET_ARN,
+                "LiveKitCredentialsSecretArn": LIVEKIT_SECRET_ARN,
+                "AgentWorkerImageUri": image_uri,
+                "AgentWorkerVersion": "old-commit",
+                "AgentWorkerHubDeviceTokenSecretArn": (
+                    "arn:aws:secretsmanager:us-west-1:123456789012:secret:worker-token"
+                ),
+                "AgentWorkerDesiredCount": 1,
+            }
+        )
+
+    def test_sam_deploy_requires_all_explicit_parameters(self) -> None:
+        ctx = self._deploy_ctx({"LiveKitUrl": "wss://livekit.example.test"})
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("marvain_cli.ops.run_cmd") as run_cmd,
+            mock.patch("marvain_cli.ops._eprint") as eprint,
+        ):
+            rc = sam_deploy(ctx, dry_run=True, guided=False)
+
+        self.assertEqual(rc, 2)
+        run_cmd.assert_not_called()
+        errors = "\n".join(str(call.args[0]) for call in eprint.call_args_list)
+        self.assertIn("ArtifactCorsAllowedOrigins", errors)
+        self.assertIn("AgentWorkerImageUri", errors)
+        self.assertIn("AgentWorkerVersion", errors)
+        self.assertIn("AgentWorkerHubDeviceTokenSecretArn", errors)
+        self.assertIn("AgentWorkerDesiredCount", errors)
+        self.assertIn("OpenAICredentialsSecretArn", errors)
+        self.assertIn("LiveKitCredentialsSecretArn", errors)
+
+    def test_sam_deploy_rejects_an_unpinned_agent_worker_image(self) -> None:
+        ctx = self._deploy_ctx(
+            {
+                "LiveKitUrl": "wss://livekit.example.test",
+                "ArtifactCorsAllowedOrigins": "https://localhost:8084",
+                "OpenAICredentialsSecretArn": OPENAI_SECRET_ARN,
+                "LiveKitCredentialsSecretArn": LIVEKIT_SECRET_ARN,
+                "AgentWorkerImageUri": "123456789012.dkr.ecr.us-east-1.amazonaws.com/marvain-agent:latest",
+                "AgentWorkerVersion": "test-release",
+                "AgentWorkerHubDeviceTokenSecretArn": (
+                    "arn:aws:secretsmanager:us-east-1:123456789012:secret:worker-token"
+                ),
+                "AgentWorkerDesiredCount": 0,
+            }
+        )
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("marvain_cli.ops.run_cmd") as run_cmd,
+            mock.patch("marvain_cli.ops._eprint") as eprint,
+        ):
+            rc = sam_deploy(ctx, dry_run=True, guided=False)
+
+        self.assertEqual(rc, 2)
+        run_cmd.assert_not_called()
+        errors = "\n".join(str(call.args[0]) for call in eprint.call_args_list)
+        self.assertIn("pinned by a 64-character sha256 digest", errors)
+
+    def test_sam_deploy_requires_explicit_artifact_cors_origins(self) -> None:
+        image_uri = "123456789012.dkr.ecr.us-east-1.amazonaws.com/marvain-agent@sha256:" + "a" * 64
+        ctx = self._deploy_ctx(
+            {
+                "LiveKitUrl": "wss://livekit.example.test",
+                "OpenAICredentialsSecretArn": OPENAI_SECRET_ARN,
+                "LiveKitCredentialsSecretArn": LIVEKIT_SECRET_ARN,
+                "AgentWorkerImageUri": image_uri,
+                "AgentWorkerVersion": "test-release",
+                "AgentWorkerHubDeviceTokenSecretArn": (
+                    "arn:aws:secretsmanager:us-east-1:123456789012:secret:worker-token"
+                ),
+                "AgentWorkerDesiredCount": 0,
+            }
+        )
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("marvain_cli.ops.run_cmd") as run_cmd,
+            mock.patch("marvain_cli.ops._eprint") as eprint,
+        ):
+            rc = sam_deploy(ctx, dry_run=True, guided=False)
+
+        self.assertEqual(rc, 2)
+        run_cmd.assert_not_called()
+        errors = "\n".join(str(call.args[0]) for call in eprint.call_args_list)
+        self.assertIn("Missing required SAM parameter overrides: ArtifactCorsAllowedOrigins", errors)
+
+    def test_sam_deploy_passes_explicit_agent_worker_parameters(self) -> None:
+        image_uri = "123456789012.dkr.ecr.us-east-1.amazonaws.com/marvain-agent@sha256:" + "a" * 64
+        ctx = self._deploy_ctx(
+            {
+                "LiveKitUrl": "wss://livekit.example.test",
+                "ArtifactCorsAllowedOrigins": "https://localhost:8084",
+                "OpenAICredentialsSecretArn": OPENAI_SECRET_ARN,
+                "LiveKitCredentialsSecretArn": LIVEKIT_SECRET_ARN,
+                "AgentWorkerImageUri": image_uri,
+                "AgentWorkerVersion": "test-release",
+                "AgentWorkerHubDeviceTokenSecretArn": (
+                    "arn:aws:secretsmanager:us-east-1:123456789012:secret:worker-token"
+                ),
+                "AgentWorkerDesiredCount": 0,
+            }
+        )
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("marvain_cli.ops.run_cmd", return_value=0) as run_cmd,
+        ):
+            rc = sam_deploy(ctx, dry_run=True, guided=False)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(run_cmd.call_count, 2)
+        deploy_cmd = run_cmd.call_args_list[1].args[0]
+        self.assertIn(f"AgentWorkerImageUri={image_uri}", deploy_cmd)
+        self.assertIn("ArtifactCorsAllowedOrigins=https://localhost:8084", deploy_cmd)
+        self.assertIn("AgentWorkerVersion=test-release", deploy_cmd)
+        self.assertIn("AgentWorkerDesiredCount=0", deploy_cmd)
+        self.assertIn("--s3-bucket", deploy_cmd)
+        self.assertIn("marvain-test-packaging-bucket", deploy_cmd)
+        self.assertNotIn("--resolve-s3", deploy_cmd)
+        tag_flag = deploy_cmd.index("--tags")
+        self.assertEqual(deploy_cmd[tag_flag + 1], MARVAIN_PROJECT_TAG)
+
+    def test_sam_deploy_accepts_explicit_artifact_origin_environment_contract(self) -> None:
+        image_uri = "123456789012.dkr.ecr.us-west-1.amazonaws.com/marvain-agent@sha256:" + "a" * 64
+        ctx = self._deploy_ctx(
+            {
+                "AgentWorkerImageUri": image_uri,
+                "OpenAICredentialsSecretArn": OPENAI_SECRET_ARN,
+                "LiveKitCredentialsSecretArn": LIVEKIT_SECRET_ARN,
+                "AgentWorkerVersion": "test-release",
+                "AgentWorkerHubDeviceTokenSecretArn": (
+                    "arn:aws:secretsmanager:us-west-1:123456789012:secret:worker-token"
+                ),
+                "AgentWorkerDesiredCount": 1,
+            }
+        )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "LIVEKIT_URL": "wss://livekit.example.test",
+                    "ARTIFACT_CORS_ALLOWED_ORIGINS": "https://localhost:8084",
+                    "COGNITO_DOMAIN_PREFIX": "marvain-cleanroom-test",
+                },
+                clear=True,
+            ),
+            mock.patch("marvain_cli.ops.run_cmd", return_value=0) as run_cmd,
+        ):
+            rc = sam_deploy(ctx, dry_run=True, guided=False)
+
+        self.assertEqual(rc, 0)
+        deploy_cmd = run_cmd.call_args_list[1].args[0]
+        self.assertIn("LiveKitUrl=wss://livekit.example.test", deploy_cmd)
+        self.assertIn("ArtifactCorsAllowedOrigins=https://localhost:8084", deploy_cmd)
+        self.assertIn("CognitoDomainPrefix=marvain-cleanroom-test", deploy_cmd)
+
+    def test_prepare_agent_worker_deployment_dry_run_is_explicit_and_non_mutating(self) -> None:
+        env_cfg = {"sam": {"parameter_overrides": {}}}
+        ctx = Ctx(
+            config_path=Path("/tmp/marvain-cleanroom.yaml"),
+            cfg={"envs": {"cleanroom": env_cfg}},
+            env=ResolvedEnv(
+                env="cleanroom",
+                aws_profile="lsmc",
+                aws_region="us-west-1",
+                stack_name="marvain-cleanroom-20260712T103857Z",
+                raw=env_cfg,
+            ),
+        )
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("marvain_cli.ops.save_config_dict") as save_config,
+        ):
+            receipt = prepare_agent_worker_deployment(
+                ctx,
+                dry_run=True,
+                worker_version="commit-123",
+                image_tag=None,
+            )
+
+        save_config.assert_not_called()
+        self.assertEqual(receipt["repository_name"], "marvain-cleanroom-20260712t103857z-agent-worker")
+        self.assertEqual(receipt["packaging_stack_name"], "marvain-cleanroom-20260712T103857Z-packaging")
+        self.assertEqual(
+            receipt["worker_secret_name"],
+            "marvain-cleanroom-20260712T103857Z/agent-worker-device-token",
+        )
+        self.assertEqual(receipt["openai_secret_name"], "marvain-cleanroom-20260712T103857Z/openai")
+        self.assertEqual(receipt["livekit_secret_name"], "marvain-cleanroom-20260712T103857Z/livekit")
+        self.assertEqual(receipt["project_tag"], "project=marvain")
+        self.assertEqual(receipt["aws_region"], "us-west-1")
+
+    def test_prepare_agent_worker_deployment_refuses_existing_config_state(self) -> None:
+        env_cfg = {"sam": {"parameter_overrides": {"AgentWorkerVersion": "already-configured"}}}
+        ctx = Ctx(
+            config_path=Path("/tmp/marvain-cleanroom.yaml"),
+            cfg={"envs": {"cleanroom": env_cfg}},
+            env=ResolvedEnv(
+                env="cleanroom",
+                aws_profile="lsmc",
+                aws_region="us-west-1",
+                stack_name="marvain-cleanroom-test",
+                raw=env_cfg,
+            ),
+        )
+
+        with mock.patch("marvain_cli.ops._conda_preflight", return_value=0):
+            with self.assertRaisesRegex(ConfigError, "refusing to overwrite existing deployment state"):
+                prepare_agent_worker_deployment(
+                    ctx,
+                    dry_run=True,
+                    worker_version="commit-123",
+                    image_tag=None,
+                )
+
+    def test_publish_agent_worker_image_dry_run_uses_only_existing_pinned_deployment_config(self) -> None:
+        ctx = self._existing_worker_ctx()
+        commit = "b" * 40
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("marvain_cli.ops._resolve_exact_source_commit", return_value=commit),
+            mock.patch("marvain_cli.ops.save_config_dict") as save_config,
+        ):
+            receipt = publish_agent_worker_image(ctx, source_commit=commit, dry_run=True)
+
+        save_config.assert_not_called()
+        self.assertTrue(receipt["dry_run"])
+        self.assertEqual(receipt["source_commit"], commit)
+        self.assertEqual(receipt["image_tag"], commit)
+        self.assertEqual(receipt["repository_name"], "marvain-agent")
+
+    def test_publish_agent_worker_image_refuses_nonexisting_stack_configuration(self) -> None:
+        raw = {"sam": {"parameter_overrides": {"AgentWorkerVersion": "old-commit"}}}
+        ctx = Ctx(
+            config_path=Path("/tmp/marvain.yaml"),
+            cfg={"envs": {"dev": raw}},
+            env=ResolvedEnv(env="dev", aws_profile="p", aws_region="r", stack_name="s", raw=raw),
+        )
+        commit = "b" * 40
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("marvain_cli.ops._resolve_exact_source_commit", return_value=commit),
+            self.assertRaisesRegex(ConfigError, "sam.s3_bucket is required"),
+        ):
+            publish_agent_worker_image(ctx, source_commit=commit, dry_run=True)
+
+    def test_publish_agent_worker_image_pins_digest_after_immutable_commit_build(self) -> None:
+        from botocore.exceptions import ClientError
+
+        ctx = self._existing_worker_ctx()
+        commit = "b" * 40
+        digest = "sha256:" + "c" * 64
+        ecr = mock.Mock()
+        ecr.describe_repositories.return_value = {
+            "repositories": [
+                {
+                    "repositoryUri": "123456789012.dkr.ecr.us-west-1.amazonaws.com/marvain-agent",
+                    "repositoryArn": "arn:aws:ecr:us-west-1:123456789012:repository/marvain-agent",
+                    "imageTagMutability": "IMMUTABLE",
+                }
+            ]
+        }
+        ecr.list_tags_for_resource.return_value = {"tags": [{"Key": "project", "Value": "marvain"}]}
+        ecr.describe_images.side_effect = [
+            ClientError({"Error": {"Code": "ImageNotFoundException", "Message": "not found"}}, "DescribeImages"),
+            {"imageDetails": [{"imageDigest": digest}]},
+        ]
+        ecr.get_authorization_token.return_value = {
+            "authorizationData": [
+                {
+                    "authorizationToken": "QVdTOmRvY2tlci1wYXNzd29yZA==",
+                    "proxyEndpoint": "https://123456789012.dkr.ecr.us-west-1.amazonaws.com",
+                }
+            ]
+        }
+        session = mock.Mock()
+        session.client.return_value = ecr
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("marvain_cli.ops._resolve_exact_source_commit", return_value=commit),
+            mock.patch("marvain_cli.ops.require_tools", return_value=[]),
+            mock.patch("boto3.Session", return_value=session),
+            mock.patch("marvain_cli.ops.run_cmd", return_value=0) as run_cmd,
+            mock.patch("marvain_cli.ops.subprocess.run") as docker_login,
+            mock.patch("marvain_cli.ops.save_config_dict") as save_config,
+        ):
+            receipt = publish_agent_worker_image(ctx, source_commit=commit, dry_run=False)
+
+        self.assertFalse(receipt["dry_run"])
+        self.assertEqual(receipt["image_uri"], f"123456789012.dkr.ecr.us-west-1.amazonaws.com/marvain-agent@{digest}")
+        overrides = ctx.env.raw["sam"]["parameter_overrides"]
+        self.assertEqual(overrides["AgentWorkerImageUri"], receipt["image_uri"])
+        self.assertEqual(overrides["AgentWorkerVersion"], commit)
+        save_config.assert_called_once_with(ctx.config_path, ctx.cfg)
+        docker_login.assert_called_once()
+        commands = [call.args[0] for call in run_cmd.call_args_list]
+        self.assertTrue(any(command[:5] == ["git", "-C", mock.ANY, "worktree", "add"] for command in commands))
+        self.assertTrue(any(command[:3] == ["docker", "buildx", "build"] for command in commands))
+        self.assertTrue(any(command[:5] == ["git", "-C", mock.ANY, "worktree", "remove"] for command in commands))
+        self.assertIn(
+            ["docker", "push", f"123456789012.dkr.ecr.us-west-1.amazonaws.com/marvain-agent:{commit}"], commands
+        )
+
+    def test_publish_agent_worker_image_refuses_reused_immutable_tag(self) -> None:
+        ctx = self._existing_worker_ctx()
+        commit = "b" * 40
+        ecr = mock.Mock()
+        ecr.describe_repositories.return_value = {
+            "repositories": [
+                {
+                    "repositoryUri": "123456789012.dkr.ecr.us-west-1.amazonaws.com/marvain-agent",
+                    "repositoryArn": "arn:aws:ecr:us-west-1:123456789012:repository/marvain-agent",
+                    "imageTagMutability": "IMMUTABLE",
+                }
+            ]
+        }
+        ecr.list_tags_for_resource.return_value = {"tags": [{"Key": "project", "Value": "marvain"}]}
+        ecr.describe_images.return_value = {"imageDetails": [{"imageDigest": "sha256:" + "d" * 64}]}
+        session = mock.Mock()
+        session.client.return_value = ecr
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("marvain_cli.ops._resolve_exact_source_commit", return_value=commit),
+            mock.patch("marvain_cli.ops.require_tools", return_value=[]),
+            mock.patch("boto3.Session", return_value=session),
+            mock.patch("marvain_cli.ops.run_cmd") as run_cmd,
+            mock.patch("marvain_cli.ops.save_config_dict") as save_config,
+            self.assertRaisesRegex(ConfigError, "already exists and is immutable"),
+        ):
+            publish_agent_worker_image(ctx, source_commit=commit, dry_run=False)
+
+        run_cmd.assert_not_called()
+        save_config.assert_not_called()
+
+    def test_finalize_agent_worker_deployment_dry_run_is_non_mutating(self) -> None:
+        agent_id = "11111111-1111-1111-1111-111111111111"
+        device_id = "22222222-2222-2222-2222-222222222222"
+        secret_arn = "arn:aws:secretsmanager:us-west-1:123456789012:secret:worker"
+        env_cfg = {
+            "sam": {"parameter_overrides": {"AgentWorkerHubDeviceTokenSecretArn": secret_arn}},
+            "bootstrap": {"agent_id": agent_id, "device_id": device_id, "device_token": "local-token"},
+            "resources": {
+                "AgentWorkerClusterName": "cluster",
+                "AgentWorkerServiceName": "service",
+            },
+        }
+        ctx = Ctx(
+            config_path=Path("/tmp/marvain-cleanroom.yaml"),
+            cfg={"envs": {"cleanroom": env_cfg}},
+            env=ResolvedEnv(
+                env="cleanroom",
+                aws_profile="lsmc",
+                aws_region="us-west-1",
+                stack_name="marvain-cleanroom-test",
+                raw=env_cfg,
+            ),
+        )
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("marvain_cli.ops.save_config_dict") as save_config,
+        ):
+            receipt = finalize_agent_worker_deployment(
+                ctx,
+                agent_id=agent_id,
+                device_id=device_id,
+                access_token=None,
+                reconcile_only=False,
+                dry_run=True,
+            )
+
+        save_config.assert_not_called()
+        self.assertTrue(receipt["dry_run"])
+        self.assertEqual(receipt["worker_secret_arn"], secret_arn)
+        self.assertEqual(env_cfg["bootstrap"]["device_token"], "local-token")
+
+    def test_finalize_agent_worker_deployment_rotates_audited_token_and_restarts_tagged_service(self) -> None:
+        agent_id = "11111111-1111-1111-1111-111111111111"
+        device_id = "22222222-2222-2222-2222-222222222222"
+        secret_arn = "arn:aws:secretsmanager:us-west-1:123456789012:secret:worker"
+        env_cfg = {
+            "sam": {"parameter_overrides": {"AgentWorkerHubDeviceTokenSecretArn": secret_arn}},
+            "bootstrap": {"agent_id": agent_id, "device_id": device_id, "device_token": "old-local-token"},
+            "resources": {
+                "AgentWorkerClusterName": "cluster",
+                "AgentWorkerServiceName": "service",
+            },
+        }
+        ctx = Ctx(
+            config_path=Path("/tmp/marvain-cleanroom.yaml"),
+            cfg={"envs": {"cleanroom": env_cfg}},
+            env=ResolvedEnv(
+                env="cleanroom",
+                aws_profile="lsmc",
+                aws_region="us-west-1",
+                stack_name="marvain-cleanroom-test",
+                raw=env_cfg,
+            ),
+        )
+        secrets_manager = mock.Mock()
+        secrets_manager.describe_secret.return_value = {
+            "Tags": [{"Key": "project", "Value": "marvain"}],
+        }
+        secrets_manager.put_secret_value.return_value = {"VersionId": "version-2"}
+        ecs = mock.Mock()
+        ecs.describe_services.side_effect = [
+            {
+                "services": [
+                    {
+                        "serviceArn": "arn:aws:ecs:us-west-1:123456789012:service/cluster/service",
+                        "tags": [{"key": "project", "value": "marvain"}],
+                    }
+                ]
+            },
+            {
+                "services": [
+                    {
+                        "desiredCount": 1,
+                        "runningCount": 1,
+                        "deployments": [{"status": "PRIMARY", "rolloutState": "COMPLETED"}],
+                    }
+                ]
+            },
+        ]
+        session = mock.Mock()
+        session.client.side_effect = lambda name: secrets_manager if name == "secretsmanager" else ecs
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("boto3.Session", return_value=session),
+            mock.patch(
+                "marvain_cli.ops.hub_api_json",
+                side_effect=[
+                    {"device_id": device_id, "device_token": "rotated-worker-token"},
+                    {"agent_id": agent_id, "persona_id": "persona-1"},
+                ],
+            ) as hub_call,
+            mock.patch("marvain_cli.ops.resolve_user_access_token", return_value="access-token") as resolve_token,
+            mock.patch("marvain_cli.ops.save_config_dict") as save_config,
+        ):
+            receipt = finalize_agent_worker_deployment(
+                ctx,
+                agent_id=agent_id,
+                device_id=device_id,
+                access_token=None,
+                reconcile_only=False,
+                dry_run=False,
+                cognito_email="owner@example.test",
+                password_stdin=True,
+            )
+
+        resolve_token.assert_called_once_with(
+            ctx,
+            access_token=None,
+            cognito_email="owner@example.test",
+            password_stdin=True,
+            dry_run=False,
+        )
+        self.assertEqual(hub_call.call_count, 2)
+        self.assertEqual(hub_call.call_args_list[0].kwargs["path"], f"/v1/devices/{device_id}/rotate-token")
+        self.assertEqual(hub_call.call_args_list[1].kwargs["path"], f"/v1/agents/{agent_id}/personas/default")
+        secrets_manager.put_secret_value.assert_called_once_with(
+            SecretId=secret_arn,
+            SecretString='{"device_token": "rotated-worker-token"}',
+        )
+        ecs.update_service.assert_called_once_with(cluster="cluster", service="service", forceNewDeployment=True)
+        ecs.get_waiter.return_value.wait.assert_called_once_with(cluster="cluster", services=["service"])
+        save_config.assert_called_once_with(ctx.config_path, ctx.cfg)
+        self.assertNotIn("device_token", env_cfg["bootstrap"])
+        self.assertEqual(env_cfg["bootstrap"]["device_token_secret_arn"], secret_arn)
+        self.assertEqual(receipt["rollout_state"], "COMPLETED")
+
     def test_split_sql_ignores_comment_lines_and_splits(self) -> None:
         sql = """-- comment\nCREATE TABLE a(x int);\n\n-- another\nCREATE TABLE b(y int);"""
         stmts = _split_sql(sql)
         self.assertEqual(len(stmts), 2)
         self.assertTrue(stmts[0].startswith("CREATE TABLE a"))
         self.assertTrue(stmts[1].startswith("CREATE TABLE b"))
+
+    def test_canonical_schema_splits_into_explicit_initialization_statements(self) -> None:
+        statements = _split_sql(Path("sql/schema.sql").read_text(encoding="utf-8"))
+
+        self.assertEqual(len(statements), 141)
+        self.assertEqual(statements[0], "CREATE EXTENSION pgcrypto WITH SCHEMA public")
+        self.assertEqual(statements[1], "CREATE EXTENSION vector WITH SCHEMA public")
+        self.assertTrue(statements[-1].startswith("COMMENT ON COLUMN public.devices.provisioned_by"))
 
     def test_bootstrap_casts_uuid_params_for_rds_data_api(self) -> None:
         captured_sql: list[str] = []
@@ -100,6 +626,73 @@ class TestOps(unittest.TestCase):
         # Bootstrap now auto-creates agent_membership for the first user
         self.assertTrue(any("SELECT user_id FROM users" in s for s in captured_sql))
         self.assertTrue(any("INSERT INTO agent_memberships" in s for s in captured_sql))
+
+    def test_bootstrap_registers_secret_backed_worker_token_without_exposing_plaintext(self) -> None:
+        import hashlib
+
+        token = "worker-token-must-not-be-printed"
+        secret_arn = "arn:aws:secretsmanager:us-west-1:123456789012:secret:cleanroom-worker"
+        captured_params: list[list[dict]] = []
+        identifiers = iter(
+            [
+                "11111111-1111-1111-1111-111111111111",
+                "22222222-2222-2222-2222-222222222222",
+                "33333333-3333-3333-3333-333333333333",
+                "44444444-4444-4444-4444-444444444444",
+            ]
+        )
+
+        def fake_rds_execute(*_args, **kwargs):
+            captured_params.append(kwargs.get("parameters") or [])
+            if str(kwargs.get("sql", "")).startswith("SELECT user_id"):
+                return {"records": []}
+            return {"records": [[{"stringValue": next(identifiers)}]]}
+
+        env_cfg = {
+            "sam": {"parameter_overrides": {"AgentWorkerHubDeviceTokenSecretArn": secret_arn}},
+            "bootstrap": {},
+        }
+        cfg = {"envs": {"cleanroom": env_cfg}}
+        ctx = Ctx(
+            config_path=Path("/tmp/marvain-cleanroom.yaml"),
+            cfg=cfg,
+            env=ResolvedEnv(
+                env="cleanroom",
+                aws_profile="lsmc",
+                aws_region="us-west-1",
+                stack_name="marvain-cleanroom-test",
+                raw=env_cfg,
+            ),
+        )
+        stdout = io.StringIO()
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("marvain_cli.ops._db_outputs", return_value=("db", "sec", "name")),
+            mock.patch("marvain_cli.ops._fetch_secret_json", return_value={"device_token": token}),
+            mock.patch("marvain_cli.ops._rds_execute", side_effect=fake_rds_execute),
+            mock.patch("marvain_cli.ops._eprint"),
+            mock.patch("marvain_cli.ops.save_config_dict"),
+            contextlib.redirect_stdout(stdout),
+        ):
+            rc = bootstrap(
+                ctx,
+                dry_run=False,
+                agent_name="Forge",
+                space_name="home",
+                device_name="worker",
+                force=False,
+                worker_device_token=True,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertNotIn(token, stdout.getvalue())
+        bootstrap_config = cfg["envs"]["cleanroom"]["bootstrap"]
+        self.assertEqual(bootstrap_config["device_token_secret_arn"], secret_arn)
+        self.assertNotIn("device_token", bootstrap_config)
+        expected_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        flattened_params = [parameter for parameters in captured_params for parameter in parameters]
+        self.assertIn({"name": "h", "value": {"stringValue": expected_hash}}, flattened_params)
 
     def test_examples_create_creates_agent_space_device_and_seeds_memories(self) -> None:
         captured_sql: list[str] = []
@@ -222,7 +815,7 @@ class TestOps(unittest.TestCase):
         self.assertIn(" sam logs ", joined)
         self.assertNotIn("--name", joined)
 
-    def test_init_db_dry_run_applies_all_migrations_in_order_when_no_sql_file(self) -> None:
+    def test_init_db_dry_run_uses_only_canonical_schema_by_default(self) -> None:
         emitted: list[str] = []
 
         def cap(msg: str) -> None:
@@ -242,21 +835,23 @@ class TestOps(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         joined = "\n".join(emitted)
-        self.assertIn("sql/001_init.sql", joined)
-        self.assertIn("sql/002_users_and_memberships.sql", joined)
-        self.assertIn("sql/003_owner_unique_index.sql", joined)
-        self.assertIn("sql/017_integration_messages.sql", joined)
-        self.assertIn("sql/018_integration_accounts.sql", joined)
-        self.assertIn("sql/019_integration_sync_state.sql", joined)
-        self.assertLess(joined.find("sql/001_init.sql"), joined.find("sql/002_users_and_memberships.sql"))
-        self.assertLess(joined.find("sql/002_users_and_memberships.sql"), joined.find("sql/003_owner_unique_index.sql"))
-        self.assertLess(joined.find("sql/016_action_idempotency.sql"), joined.find("sql/017_integration_messages.sql"))
-        self.assertLess(
-            joined.find("sql/017_integration_messages.sql"), joined.find("sql/018_integration_accounts.sql")
+        self.assertIn("initialize the database", joined)
+        self.assertIn("sql/schema.sql", joined)
+        self.assertEqual(joined.count("sql/schema.sql"), 1)
+        self.assertNotIn("sql/0", joined)
+
+    def test_init_db_rejects_missing_explicit_schema_file(self) -> None:
+        ctx = Ctx(
+            config_path=Path("/tmp/marvain.yaml"),
+            cfg={"envs": {"dev": {}}},
+            env=ResolvedEnv(env="dev", aws_profile="p", aws_region="r", stack_name="s", raw={}),
         )
-        self.assertLess(
-            joined.find("sql/018_integration_accounts.sql"), joined.find("sql/019_integration_sync_state.sql")
-        )
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            self.assertRaisesRegex(ConfigError, "Schema file does not exist"),
+        ):
+            init_db(ctx, dry_run=True, sql_file="/tmp/does-not-exist-marvain-schema.sql")
 
     def test_hub_claim_first_owner_dry_run_emits_http_request_without_leaking_token(self) -> None:
         emitted: list[str] = []
@@ -329,6 +924,9 @@ class TestGuiLifecycle(unittest.TestCase):
             cfg={
                 "envs": {
                     "dev": {
+                        "sam": {"parameter_overrides": {
+                            "PlannerModel": "gpt-4.1-mini", "AuthAllowedEmailDomains": "example.test",
+                        }},
                         "resources": {
                             "DbClusterArn": "arn:aws:rds:us-east-1:123456789012:cluster:test",
                             "DbSecretArn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:test",
@@ -336,7 +934,12 @@ class TestGuiLifecycle(unittest.TestCase):
                             "CognitoUserPoolId": "us-east-1_test",
                             "CognitoAppClientId": "testclientid",
                             "CognitoDomain": "test.auth.us-east-1.amazoncognito.com",
-                        }
+                            "OAuthTransactionsTableName": "test-oauth-transactions",
+                            "LiveKitUrl": "wss://livekit.example.test",
+                            "LiveKitAgentName": "test-agent",
+                            "SessionSecretArn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:session",
+                            "OpenAISecretArn": OPENAI_SECRET_ARN,
+                        },
                     }
                 }
             },
@@ -355,37 +958,13 @@ class TestGuiLifecycle(unittest.TestCase):
         self.assertEqual(log_file.name, GUI_LOG_FILENAME)
         self.assertTrue(log_file.parent.exists())
 
-    def test_cluster_identifier_from_arn_extracts_cluster_name(self) -> None:
-        ident = _cluster_identifier_from_arn("arn:aws:rds:us-east-1:123456789012:cluster:marvain-dev")
-        self.assertEqual(ident, "marvain-dev")
-
-    def test_ensure_tapdb_runtime_config_writes_config_from_stack_resources(self) -> None:
-        ctx = self._make_ctx()
-        resources = ctx.cfg["envs"]["dev"]["resources"]
-        with (
-            tempfile.TemporaryDirectory() as td,
-            mock.patch.dict(
-                "os.environ",
-                {"XDG_CONFIG_HOME": td, "MARVAIN_TAPDB_CONFIG_PATH": "", "TAPDB_CONFIG_PATH": ""},
-                clear=False,
-            ),
-            mock.patch(
-                "marvain_cli.ops.run_json",
-                return_value={"DBClusters": [{"Endpoint": "db.example.com", "Port": 5432}]},
-            ) as run_json_mock,
-        ):
-            path = _ensure_tapdb_runtime_config(ctx, resources=resources)
-
-            self.assertIsNotNone(path)
-            assert path is not None
-            self.assertTrue(path.exists())
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            text = path.read_text(encoding="utf-8")
-            self.assertIn("engine_type: aurora", text)
-            self.assertIn("host: db.example.com", text)
-            self.assertIn("secret_arn:", text)
-            self.assertIn("domain_code: MVN", text)
-            run_json_mock.assert_called_once()
+    def test_tapdb_runtime_config_requires_an_explicit_local_binding(self) -> None:
+        with mock.patch.dict(os.environ, MARVAIN_TAPDB_CONFIG_PATH=""):
+            with self.assertRaisesRegex(ConfigError, "MARVAIN_TAPDB_CONFIG_PATH"):
+                _tapdb_runtime_config()
+        with tempfile.NamedTemporaryFile() as config:
+            with mock.patch.dict(os.environ, MARVAIN_TAPDB_CONFIG_PATH=config.name):
+                self.assertEqual(_tapdb_runtime_config(), Path(config.name).resolve())
 
     def test_write_and_read_pid_file(self) -> None:
         """Test PID file write/read/remove cycle."""
@@ -456,6 +1035,50 @@ class TestGuiLifecycle(unittest.TestCase):
         joined = "\n".join(emitted)
         self.assertIn("[dry-run]", joined)
         self.assertIn("uvicorn", joined)
+
+    def test_gui_start_requires_explicit_session_secret_source(self) -> None:
+        """GUI start must not create local-only WS session secrets."""
+        emitted: list[str] = []
+        ctx = self._make_ctx()
+        ctx.cfg["envs"]["dev"]["resources"].pop("SessionSecretArn")
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("marvain_cli.ops._is_port_in_use", return_value=False),
+            mock.patch("marvain_cli.ops._eprint", side_effect=lambda m: emitted.append(m)),
+            mock.patch("pathlib.Path.exists", return_value=True),
+            mock.patch("marvain_cli.ops._tapdb_runtime_config", return_value=Path("/test-tapdb.json")),
+            mock.patch("marvain_cli.ops._fetch_secret_json", return_value={"api_key": "test-openai-key"}),
+            mock.patch.dict(os.environ, {
+                "SESSION_SECRET_KEY": "", "SESSION_SECRET_ARN": "", "PUBLIC_BASE_URL": "https://testserver",
+            }),
+        ):
+            rc = gui_start(ctx, dry_run=False, host=GUI_DEFAULT_HOST, port=GUI_DEFAULT_PORT, reload=True, https=False)
+
+        self.assertEqual(rc, 2)
+        self.assertIn("SESSION_SECRET_ARN or SESSION_SECRET_KEY is required", "\n".join(emitted))
+
+    def test_gui_start_configures_openai_memory_classifier(self) -> None:
+        ctx = self._make_ctx()
+        process = mock.Mock(pid=1234)
+
+        with (
+            mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
+            mock.patch("marvain_cli.ops._is_port_in_use", return_value=False),
+            mock.patch("marvain_cli.ops._tapdb_runtime_config", return_value=Path("/test-tapdb.json")),
+            mock.patch("marvain_cli.ops._fetch_secret_json", return_value={"api_key": "test-openai-key"}),
+            mock.patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://testserver"}),
+            mock.patch("marvain_cli.ops.subprocess.Popen", return_value=process) as popen,
+            mock.patch("marvain_cli.ops._write_pid_file"),
+            mock.patch("builtins.open", mock.mock_open()),
+        ):
+            rc = gui_start(ctx, dry_run=False, port=GUI_DEFAULT_PORT, reload=False, https=False)
+
+        self.assertEqual(rc, 0)
+        child_env = popen.call_args.kwargs["env"]
+        self.assertEqual(child_env["MARVAIN_MEMORY_CLASSIFIER_PROVIDER"], "openai")
+        self.assertEqual(child_env["MARVAIN_MEMORY_CLASSIFIER_MODEL"], "gpt-4.1-mini")
+        self.assertEqual(child_env["OPENAI_API_KEY"], "test-openai-key")
 
     def test_gui_start_detects_port_conflict(self) -> None:
         """gui_start should fail when port is already in use."""

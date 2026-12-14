@@ -9,7 +9,7 @@
     <p class="text-muted">Manage people and their consent grants</p>
   </div>
   <div class="page-actions">
-    <a href="/recognition" class="btn btn-outline">
+    <a href="{{ url_for('gui_recognition') }}" class="btn btn-outline">
       <i class="fas fa-fingerprint"></i> Recognition
     </a>
     <button type="button" class="btn btn-primary" onclick="Marvain.showModal('create-person-modal')">
@@ -313,13 +313,17 @@
     <div class="modal-body">
       <input type="hidden" id="enroll-person-id">
       <input type="hidden" id="enroll-agent-id">
+      <p>Voice and face enrollments both identify this person. Grant each modality's consent first, capture one person, then review the proposal in Recognition.</p>
+      <label for="enroll-space-id">Capture space</label><select id="enroll-space-id" required></select>
 
       <div class="card" style="background: var(--color-gray-800); margin-bottom: var(--spacing-md);">
         <div class="card-header">
           <h4 class="card-title"><i class="fas fa-microphone"></i> Voice</h4>
         </div>
         <div class="card-body">
-          <p class="text-muted">Record a short voice clip in the browser. (For best results, capture a clean sample.)</p>
+          <p class="text-muted">Read this aloud in your normal voice, about 15–20 seconds. Record one speaker in a quiet place.</p>
+          <blockquote id="voice-reading-prompt">The morning light falls across the table. I can hear the wind moving through the trees. After a short pause, I will speak clearly and finish this recording in my usual voice.</blockquote>
+          <p class="text-muted text-sm">Enrollment requires at least 5 seconds of detected speech. Short, mostly silent, or heavily clipped recordings are rejected. This checks sample quality, not liveness.</p>
           <div style="display:flex; gap: var(--spacing-sm); flex-wrap: wrap; align-items: center;">
             <button class="btn btn-outline btn-sm" type="button" onclick="startVoiceRecording()" id="voice-start-btn">
               <i class="fas fa-circle"></i> Start
@@ -446,7 +450,7 @@ function filterPeople() {
 async function editPerson(personId) {
   try {
     Marvain.showLoading('Loading person details...');
-    const response = await fetch(`/api/people/${personId}`);
+    const response = await fetch(Marvain.path(`/api/people/${personId}`));
     if (!response.ok) {
       const err = await response.json();
       throw new Error(err.detail || 'Failed to load person');
@@ -471,7 +475,7 @@ async function submitEditPerson(event) {
 
   try {
     Marvain.showLoading('Saving changes...');
-    const response = await fetch(`/api/people/${personId}`, {
+    const response = await fetch(Marvain.path(`/api/people/${personId}`), {
       method: 'PATCH',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({display_name: displayName})
@@ -525,7 +529,7 @@ async function manageConsent(personId, displayName) {
 
   // Prefill from server so users can confirm consent actually saved.
   try {
-    const resp = await fetch(`/api/people/${personId}/consent`, {
+    const resp = await fetch(Marvain.path(`/api/people/${personId}/consent`), {
       method: 'GET',
       headers: {'Accept': 'application/json'}
     });
@@ -565,7 +569,7 @@ async function submitCreatePerson(event) {
 
   try {
     Marvain.showLoading('Adding person...');
-    const response = await fetch('/api/people', {
+    const response = await fetch(Marvain.path('/api/people'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(data)
@@ -608,7 +612,7 @@ async function submitConsent(event) {
 
   try {
     Marvain.showLoading('Saving consent...');
-    const response = await fetch(`/api/people/${personId}/consent`, {
+    const response = await fetch(Marvain.path(`/api/people/${personId}/consent`), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({consents: consents})
@@ -646,7 +650,7 @@ async function submitLinkAccount(event) {
   const email = document.getElementById('link-email').value;
   try {
     Marvain.showLoading('Linking account...');
-    const response = await fetch(`/api/people/${personId}/link-account`, {
+    const response = await fetch(Marvain.path(`/api/people/${personId}/link-account`), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({email: email})
@@ -667,6 +671,8 @@ async function submitLinkAccount(event) {
 let _voiceRecorder = null;
 let _voiceChunks = [];
 let _voiceBlob = null;
+let _voiceStartedAt = null;
+let _voiceCaptureEvent = null;
 let _faceStream = null;
 let _faceBlob = null;
 
@@ -674,6 +680,9 @@ function openEnrollModal(personId, agentId, displayName) {
   document.getElementById('enroll-person-id').value = personId;
   document.getElementById('enroll-agent-id').value = agentId;
   document.getElementById('enroll-person-name').textContent = displayName;
+  const spaceSelect = document.getElementById('enroll-space-id');
+  spaceSelect.replaceChildren(new Option('Choose a space', ''));
+  (agentSpaces[agentId] || []).forEach(s => spaceSelect.add(new Option(s.name, s.space_id)));
   document.getElementById('voice-status').textContent = '';
   document.getElementById('face-status').textContent = '';
   document.getElementById('voice-start-btn').disabled = false;
@@ -689,6 +698,7 @@ function openEnrollModal(personId, agentId, displayName) {
 }
 
 function closeEnrollModal() {
+  _voiceCaptureEvent = null;
   try { if (_voiceRecorder && _voiceRecorder.state !== 'inactive') _voiceRecorder.stop(); } catch (e) {}
   _voiceRecorder = null;
   _voiceChunks = [];
@@ -704,6 +714,7 @@ function closeEnrollModal() {
 
 async function startVoiceRecording() {
   try {
+    _voiceCaptureEvent = null;
     const stream = await navigator.mediaDevices.getUserMedia({audio: true});
     _voiceChunks = [];
     _voiceBlob = null;
@@ -712,11 +723,16 @@ async function startVoiceRecording() {
     _voiceRecorder.onstop = () => {
       stream.getTracks().forEach(t => t.stop());
       _voiceBlob = new Blob(_voiceChunks, {type: _voiceRecorder.mimeType || 'audio/webm'});
-      document.getElementById('voice-status').textContent = `Recorded ${Math.round(_voiceBlob.size/1024)} KB`;
-      document.getElementById('voice-upload-btn').disabled = false;
+      const seconds = (performance.now() - _voiceStartedAt) / 1000;
+      document.getElementById('voice-status').textContent = seconds < 5
+        ? 'Recording too short. Click Start and read the full prompt aloud.'
+        : `Recorded ${seconds.toFixed(1)} seconds. Upload to check speech quality.`;
+      document.getElementById('voice-upload-btn').disabled = seconds < 5;
+      if (seconds < 5) _voiceBlob = null;
       document.getElementById('voice-start-btn').disabled = false;
       document.getElementById('voice-stop-btn').disabled = true;
     };
+    _voiceStartedAt = performance.now();
     _voiceRecorder.start();
     document.getElementById('voice-status').textContent = 'Recording...';
     document.getElementById('voice-start-btn').disabled = true;
@@ -741,35 +757,46 @@ async function uploadVoiceEnrollment() {
   const filename = `voice_enroll_${personId}_${Date.now()}.webm`;
   try {
     Marvain.showLoading('Uploading voice clip...');
+    const space = document.getElementById('enroll-space-id').value;
+    if (!space) throw new Error('Choose the capture space');
     const form = new FormData();
     form.append('agent_id', agentId);
-    form.append('purpose', 'recognition');
+    form.append('space_id', space);
+    form.append('person_id', personId);
+    form.append('modality', 'voice');
     form.append('file', _voiceBlob, filename);
-    const uploadResp = await fetch('/api/artifacts/upload', {method: 'POST', body: form});
-    if (!uploadResp.ok) {
-      const err = await uploadResp.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to upload voice sample');
-    }
-    const upload = await uploadResp.json();
-    const enrollResp = await fetch(`/api/people/${encodeURIComponent(personId)}/enroll/voice`, {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({
-        artifact_key: upload.key,
-        artifact_bucket: upload.bucket,
-        content_type: contentType
-      })
-    });
-    if (!enrollResp.ok) {
-      const err = await enrollResp.json();
-      throw new Error(err.detail || 'Failed to enqueue enrollment');
-    }
+    const response = await fetch(Marvain.path('/api/recognition/captures'), {method:'POST',body:form});
+    if (!response.ok) throw new Error((await response.json()).detail || 'Capture failed');
     Marvain.hideLoading();
-    document.getElementById('voice-status').textContent = 'Uploaded and queued';
-    Marvain.showToast('success', 'Queued', 'Voice enrollment queued');
+    const receipt = await response.json();
+    _voiceCaptureEvent = receipt.event_id;
+    document.getElementById('voice-status').textContent = 'Uploaded; checking speech quality and preparing enrollment…';
     document.getElementById('voice-upload-btn').disabled = true;
+    while (_voiceCaptureEvent === receipt.event_id) {
+      const statusResponse = await fetch(Marvain.path('/api/recognition/captures/' + encodeURIComponent(receipt.event_id)));
+      const result = await statusResponse.json();
+      if (!statusResponse.ok) throw new Error(result.detail || 'Cannot read voice processing status');
+      if (_voiceCaptureEvent !== receipt.event_id) return;
+      if (result.status === 'rejected') {
+        _voiceBlob = null;
+        document.getElementById('voice-status').textContent = result.message;
+        Marvain.showToast('error', 'Record again', result.message);
+        _voiceCaptureEvent = null;
+        break;
+      }
+      if (result.status === 'review_required') {
+        const quality = result.quality;
+        document.getElementById('voice-status').textContent = 'Ready for review in Recognition' +
+          (quality ? ` (${quality.detected_speech_seconds} seconds of detected speech)` : '');
+        Marvain.showToast('success', 'Ready for review', 'Review and accept John’s enrollment proposal in Recognition.');
+        _voiceCaptureEvent = null;
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
   } catch (error) {
     Marvain.hideLoading();
+    document.getElementById('voice-status').textContent = error.message;
     Marvain.showToast('error', 'Error', error.message);
   }
 }
@@ -811,32 +838,19 @@ async function uploadFaceEnrollment() {
   const filename = `face_enroll_${personId}_${Date.now()}.jpg`;
   try {
     Marvain.showLoading('Uploading snapshot...');
+    const space = document.getElementById('enroll-space-id').value;
+    if (!space) throw new Error('Choose the capture space');
     const form = new FormData();
     form.append('agent_id', agentId);
-    form.append('purpose', 'recognition');
+    form.append('space_id', space);
+    form.append('person_id', personId);
+    form.append('modality', 'face');
     form.append('file', _faceBlob, filename);
-    const uploadResp = await fetch('/api/artifacts/upload', {method: 'POST', body: form});
-    if (!uploadResp.ok) {
-      const err = await uploadResp.json().catch(() => ({}));
-      throw new Error(err.detail || 'Failed to upload face sample');
-    }
-    const upload = await uploadResp.json();
-    const enrollResp = await fetch(`/api/people/${encodeURIComponent(personId)}/enroll/face`, {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({
-        artifact_key: upload.key,
-        artifact_bucket: upload.bucket,
-        content_type: contentType
-      })
-    });
-    if (!enrollResp.ok) {
-      const err = await enrollResp.json();
-      throw new Error(err.detail || 'Failed to enqueue enrollment');
-    }
+    const response = await fetch(Marvain.path('/api/recognition/captures'), {method:'POST',body:form});
+    if (!response.ok) throw new Error((await response.json()).detail || 'Capture failed');
     Marvain.hideLoading();
-    document.getElementById('face-status').textContent = 'Uploaded and queued';
-    Marvain.showToast('success', 'Queued', 'Face enrollment queued');
+    document.getElementById('face-status').textContent = 'Ready for enrollment review';
+    Marvain.showToast('success', 'Ready for review', 'Review this face enrollment proposal in Recognition.');
     document.getElementById('face-upload-btn').disabled = true;
   } catch (error) {
     Marvain.hideLoading();
@@ -986,7 +1000,7 @@ async function startEnrollOnDevice() {
 
   try {
     Marvain.showLoading('Starting enrollment on device...');
-    const resp = await fetch('/api/actions', {
+    const resp = await fetch(Marvain.path('/api/actions'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(actionBody),

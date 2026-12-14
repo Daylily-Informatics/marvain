@@ -113,8 +113,8 @@ class TestCliCoreSmoke(unittest.TestCase):
         with mock.patch.dict(os.environ, {"MARVAIN_ACTIVE": ""}, clear=False):
             result = invoke(app, ["--dry-run", "build"], prog_name="marvain")
 
-        self.assertNotEqual(result.exit_code, 0)
-        self.assertIn("Runtime validation failed", result.output)
+        assert_exit_code(result, 3)
+        self.assertIn("marvain-active-env: Marvain is not active.", result.stderr)
 
     def test_cli_uses_cli_core_pattern_without_local_typer_shim(self) -> None:
         from pathlib import Path

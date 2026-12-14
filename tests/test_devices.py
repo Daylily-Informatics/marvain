@@ -42,7 +42,6 @@ def _load_hub_api_app_module():
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
     os.environ.setdefault("ENVIRONMENT", "test")
-    os.environ.setdefault("SESSION_SECRET_KEY", "test-session-secret")
 
     for mod_name in ["api_app", "hub_api_app_for_tests_devices"]:
         if mod_name in sys.modules:
@@ -53,7 +52,9 @@ def _load_hub_api_app_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(mod)
 
     _cached_hub_api_module = mod
@@ -270,7 +271,7 @@ class TestDeviceDeletion(unittest.TestCase):
         self.assertEqual(r.status_code, 404)
 
     def test_delete_device_success(self) -> None:
-        """Successful device deletion should remove the device."""
+        """Successful device deletion should soft-delete the device."""
         self.mod._gui_get_user = mock.Mock(
             return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="u1@example.com")
         )
@@ -285,11 +286,13 @@ class TestDeviceDeletion(unittest.TestCase):
         data = r.json()
         self.assertIn("message", data)
         self.assertEqual(data["device_id"], "device-123")
-        # Verify execute was called to delete the device
+        self.assertEqual(data["message"], "Device soft deleted")
+        self.assertEqual(data["lifecycle_state"], "soft_deleted")
+        # Verify execute was called to lifecycle-transition the device
         mock_db.execute.assert_called_once()
-        # Verify it was a DELETE statement
         call_args = mock_db.execute.call_args
-        self.assertIn("DELETE FROM devices", call_args[0][0])
+        self.assertIn("UPDATE devices", call_args[0][0])
+        self.assertIn("lifecycle_state = 'soft_deleted'", call_args[0][0])
 
 
 class TestDeviceTokenRotation(unittest.TestCase):

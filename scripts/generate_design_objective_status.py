@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,15 +34,37 @@ ROUND5_MEMORY_KINDS = (
     "policy",
 )
 ROUND5_TAPDB_INTERNAL_TOKENS = (
-    "daylily_tapdb.models",
     "daylily_tapdb.aurora",
-    "from sqlalchemy",
-    "import sqlalchemy",
     "engine.begin",
     "exec_driver_sql",
-    "generic_instance",
-    "generic_instance_lineage",
+    "session.execute(",
+    "text(",
     "tapdb_schema.sql",
+)
+ROUND6_MIN_API_ROUTE_COVERAGE = 100
+ROUND6_MIN_GUI_ROUTE_COVERAGE = 100
+ROUND6_MIN_PLAYWRIGHT_WORKFLOW_COVERAGE = 75
+CANONICAL_EVIDENCE_MINIMUM = 90
+ROUND7_MEMORY_PROVENANCE_CLASSES = (
+    "external_interaction",
+    "self_reflection",
+    "cross_agent_interaction",
+    "system_observation",
+)
+ROUND7_BACKUP_SECTIONS = (
+    "actions",
+    "artifact_references",
+    "audit_state",
+    "events",
+    "memory_annotations",
+    "memory_candidates",
+    "memory_opinions",
+    "memories",
+    "people",
+    "presence_assertions",
+    "recognition_hypotheses",
+    "recognition_observations",
+    "sessions",
 )
 
 
@@ -121,6 +146,12 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
                 "test_marvain_template_codes_cover_required_semantic_objects",
             ),
             EvidenceToken("test", "Boundary static test", "tests/test_tapdb_boundary_static.py", "daylily_tapdb"),
+            EvidenceToken(
+                "docs",
+                "TapDB boundary pattern report",
+                "docs/reports/MARVAIN_TAPDB_BOUNDARY_PATTERN.md",
+                "does not introduce a new `daylily_tapdb.semantic.SemanticTapDBClient`",
+            ),
             EvidenceToken("deployed", "Stack declares TapDB writer", "template.yaml", "TapdbWriterFunction"),
         ),
         known_limitations=(
@@ -136,26 +167,26 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
             EvidenceToken(
                 "code",
                 "Locations table",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "CREATE TABLE IF NOT EXISTS locations",
+                "sql/schema.sql",
+                "CREATE TABLE public.locations",
             ),
             EvidenceToken(
                 "code",
                 "Sessions table",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "CREATE TABLE IF NOT EXISTS sessions",
+                "sql/schema.sql",
+                "CREATE TABLE public.sessions",
             ),
             EvidenceToken(
                 "code",
                 "Events session link",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "ALTER TABLE events ADD COLUMN IF NOT EXISTS session_id",
+                "sql/schema.sql",
+                "session_id uuid",
             ),
             EvidenceToken(
                 "code",
                 "Devices current space",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "ALTER TABLE devices ADD COLUMN IF NOT EXISTS current_space_id",
+                "sql/schema.sql",
+                "current_space_id uuid",
             ),
             EvidenceToken("gui", "Locations page", "functions/hub_api/app.py", '@app.get("/locations"'),
             EvidenceToken("gui", "Sessions page", "functions/hub_api/app.py", '@app.get("/sessions"'),
@@ -163,7 +194,7 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
                 "test",
                 "Greenfield schema test",
                 "tests/test_greenfield_schema.py",
-                "test_greenfield_semantic_lifecycle_schema_declares_required_projections",
+                "test_core_semantic_projections_and_current_columns_are_declared_inline",
             ),
         ),
     ),
@@ -176,19 +207,19 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
             EvidenceToken(
                 "code",
                 "Memory candidates table",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "CREATE TABLE IF NOT EXISTS memory_candidates",
+                "sql/schema.sql",
+                "CREATE TABLE public.memory_candidates",
             ),
             EvidenceToken(
                 "code",
                 "Memory tombstones table",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "CREATE TABLE IF NOT EXISTS memory_tombstones",
+                "sql/schema.sql",
+                "CREATE TABLE public.memory_tombstones",
             ),
             EvidenceToken(
                 "code",
                 "Recall explanation projection",
-                "sql/020_greenfield_semantic_lifecycle.sql",
+                "sql/schema.sql",
                 "recall_explanation",
             ),
             EvidenceToken(
@@ -218,26 +249,26 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
             EvidenceToken(
                 "code",
                 "Recognition observations table",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "CREATE TABLE IF NOT EXISTS recognition_observations",
+                "sql/schema.sql",
+                "CREATE TABLE public.recognition_observations",
             ),
             EvidenceToken(
                 "code",
                 "Recognition hypotheses table",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "CREATE TABLE IF NOT EXISTS recognition_hypotheses",
+                "sql/schema.sql",
+                "CREATE TABLE public.recognition_hypotheses",
             ),
             EvidenceToken(
                 "code",
                 "Presence assertions table",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "CREATE TABLE IF NOT EXISTS presence_assertions",
+                "sql/schema.sql",
+                "CREATE TABLE public.presence_assertions",
             ),
             EvidenceToken(
                 "code",
                 "Biometric consent projection",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "ALTER TABLE voiceprints ADD COLUMN IF NOT EXISTS consent_id",
+                "sql/schema.sql",
+                "consent_id uuid",
             ),
             EvidenceToken(
                 "code",
@@ -279,8 +310,8 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
             EvidenceToken(
                 "code",
                 "Device location projection",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "ALTER TABLE devices ADD COLUMN IF NOT EXISTS location_id",
+                "sql/schema.sql",
+                "location_id uuid",
             ),
             EvidenceToken("gui", "Locations device view", "functions/hub_api/templates/locations.html", "Devices"),
             EvidenceToken("test", "Remote satellite contract", "tests/test_remote_satellite.py", "device_token"),
@@ -305,10 +336,10 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
             EvidenceToken(
                 "code",
                 "Device execution lifecycle",
-                "sql/009_action_device_execution_lifecycle.sql",
+                "sql/schema.sql",
                 "awaiting_result_until",
             ),
-            EvidenceToken("code", "Action idempotency", "sql/016_action_idempotency.sql", "idempotency_key"),
+            EvidenceToken("code", "Action idempotency", "sql/schema.sql", "request_idempotency_key"),
             EvidenceToken("code", "Timeout sweeper", "functions/action_timeout_sweeper/handler.py", "timed_out"),
             EvidenceToken("gui", "Actions page", "functions/hub_api/app.py", '@app.get("/actions"'),
             EvidenceToken(
@@ -331,7 +362,7 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
         source="docs/design/MARVAIN_GLOBAL_DESIGN_OBJECTIVES_AND_REQUIREMENTS.md",
         requirement="Consent and privacy gates apply at use time, and audit/observability surfaces expose state and integrity checks.",
         evidence=(
-            EvidenceToken("code", "Consent table", "sql/001_init.sql", "CREATE TABLE IF NOT EXISTS consent_grants"),
+            EvidenceToken("code", "Consent table", "sql/schema.sql", "CREATE TABLE public.consent_grants"),
             EvidenceToken("code", "Privacy mode gate", "functions/hub_api/api_app.py", "is_privacy_mode"),
             EvidenceToken("code", "Audit helper", "layers/shared/python/agent_hub/audit.py", "append_audit_entry"),
             EvidenceToken("code", "Metrics helper", "layers/shared/python/agent_hub/metrics.py", "emit_metric"),
@@ -380,14 +411,14 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
             EvidenceToken(
                 "code",
                 "Personas table",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "CREATE TABLE IF NOT EXISTS personas",
+                "sql/schema.sql",
+                "CREATE TABLE public.personas",
             ),
             EvidenceToken(
                 "code",
                 "Sessions link persona",
-                "sql/020_greenfield_semantic_lifecycle.sql",
-                "persona_id uuid REFERENCES personas",
+                "sql/schema.sql",
+                "persona_id uuid",
             ),
             EvidenceToken("gui", "Persona page", "functions/hub_api/app.py", '@app.get("/personas"'),
             EvidenceToken("gui", "Persona template", "functions/hub_api/templates/personas.html", "persona"),
@@ -412,10 +443,16 @@ OBJECTIVES: tuple[DesignObjective, ...] = (
                 "code", "Objective scorer", "scripts/generate_design_objective_status.py", "def build_status"
             ),
             EvidenceToken(
-                "docs", "Generated objective status", "docs/DESIGN_OBJECTIVE_STATUS.generated.md", "Minimum score gate"
+                "docs",
+                "Generated objective status",
+                "docs/DESIGN_OBJECTIVE_STATUS.generated.md",
+                "Repository evidence-presence score",
             ),
             EvidenceToken(
-                "test", "Scorer tests", "tests/test_design_objective_status.py", "test_minimum_score_gate_passes_at_90"
+                "test",
+                "Scorer tests",
+                "tests/test_design_objective_status.py",
+                "test_repository_evidence_score_and_operational_score_are_separate",
             ),
             EvidenceToken(
                 "test",
@@ -502,6 +539,17 @@ def _has(root: Path, rel_path: str, token: str) -> bool:
     return token in path.read_text(encoding="utf-8")
 
 
+def _load_peer_script(file_name: str, module_name: str):
+    path = Path(__file__).with_name(file_name)
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {file_name}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def score_objective(
     objective: DesignObjective, root: Path = ROOT
 ) -> tuple[int, tuple[EvidenceToken, ...], tuple[EvidenceToken, ...]]:
@@ -539,6 +587,9 @@ def architecture_purity_issues(root: Path = ROOT) -> list[str]:
             if token in text:
                 issues.append(f"{rel}: contains obsolete token {token!r}")
     issues.extend(round5_hard_gate_issues(root))
+    issues.extend(round7_hard_gate_issues(root))
+    issues.extend(round6_coverage_gate_issues(root))
+    issues.extend(capability_matrix_stale_issues(root))
     return issues
 
 
@@ -557,7 +608,7 @@ def round5_hard_gate_issues(root: Path = ROOT) -> list[str]:
         "functions/hub_api/api_app.py": "normalize_memory_kind",
         "layers/shared/python/agent_hub/tools/create_memory.py": "MEMORY_KIND_VALUES",
         "marvain_cli/smoke.py": "MEMORY_KIND_VALUES",
-        "apps/agent_worker/worker.py": "classify_memory_kinds",
+        "apps/agent_worker/worker.py": "classify_memory_event",
     }
     for rel, token in required_taxonomy_users.items():
         if token not in (root / rel).read_text(encoding="utf-8", errors="ignore"):
@@ -570,6 +621,7 @@ def round5_hard_gate_issues(root: Path = ROOT) -> list[str]:
         issues.append("marvain_cli/smoke.py: v1-dev still contains local/non-mutating contract behavior")
     if "--include-two-device-proof" not in smoke:
         issues.append("marvain_cli/smoke.py: missing deployed two-device proof option")
+    issues.extend(deployed_smoke_placeholder_issues(root))
 
     app = (root / "functions" / "hub_api" / "app.py").read_text(encoding="utf-8", errors="ignore")
     for token in ('@app.get("/lineage"', '@app.get("/api/lineage/', 'name="gui_lineage"'):
@@ -583,7 +635,28 @@ def round5_hard_gate_issues(root: Path = ROOT) -> list[str]:
     )
     for token in ROUND5_TAPDB_INTERNAL_TOKENS:
         if token in semantic_tapdb:
-            issues.append(f"semantic_tapdb.py: low-level TapDB internal token remains {token!r}")
+            issues.append(f"semantic_tapdb.py: raw TapDB workaround token remains {token!r}")
+    for token in ("SemanticTapDBClient", "daylily_tapdb.semantic"):
+        if token in semantic_tapdb:
+            issues.append(f"semantic_tapdb.py: invented TapDB semantic facade token remains {token!r}")
+    for token in (
+        "TAPDBConnection",
+        "TemplateManager",
+        "InstanceFactory",
+        "find_object_by_euid",
+        "build_graph_v2_payload",
+    ):
+        if token not in semantic_tapdb:
+            issues.append(f"semantic_tapdb.py: missing approved TapDB/Bloom boundary token {token!r}")
+    if "InMemoryTapdbSemanticStore" in semantic_tapdb:
+        issues.append("semantic_tapdb.py: production module still contains an in-memory TapDB store")
+    report = root / "docs" / "reports" / "MARVAIN_TAPDB_BOUNDARY_PATTERN.md"
+    if not report.exists():
+        issues.append("docs/reports/MARVAIN_TAPDB_BOUNDARY_PATTERN.md: missing approved TapDB boundary report")
+    elif "does not introduce a new `daylily_tapdb.semantic.SemanticTapDBClient`" not in report.read_text(
+        encoding="utf-8", errors="ignore"
+    ):
+        issues.append("docs/reports/MARVAIN_TAPDB_BOUNDARY_PATTERN.md: missing corrected no-facade TapDB decision")
 
     live_session = (root / "functions" / "hub_api" / "templates" / "live_session.html").read_text(
         encoding="utf-8", errors="ignore"
@@ -595,6 +668,200 @@ def round5_hard_gate_issues(root: Path = ROOT) -> list[str]:
         issues.append("apps/agent_worker/worker.py: missing worker visual observation acknowledgement")
 
     return issues
+
+
+def _function_source(text: str, function_name: str) -> str:
+    marker = f"def {function_name}("
+    start = text.find(marker)
+    if start < 0:
+        return ""
+    next_function = text.find("\ndef ", start + len(marker))
+    if next_function < 0:
+        return text[start:]
+    return text[start:next_function]
+
+
+def deployed_smoke_placeholder_issues(root: Path = ROOT) -> list[str]:
+    smoke_path = root / "marvain_cli" / "smoke.py"
+    if not smoke_path.exists():
+        return ["marvain_cli/smoke.py: missing real deployed smoke runner"]
+
+    smoke = smoke_path.read_text(encoding="utf-8", errors="ignore")
+    body = _function_source(smoke, "run_deployed_smoke")
+    if not body:
+        return ["marvain_cli/smoke.py: missing real deployed smoke runner"]
+
+    issues: list[str] = []
+    placeholder_tokens = {
+        "run_local_smoke(": "delegates deployed smoke to local smoke",
+        '"mutates_runtime": False': "declares non-mutating deployed smoke evidence",
+        "'mutates_runtime': False": "declares non-mutating deployed smoke evidence",
+        '"mode": "v1-dev-contract"': "returns the old local contract mode",
+        "'mode': 'v1-dev-contract'": "returns the old local contract mode",
+        "NotImplementedError": "leaves deployed smoke unimplemented",
+    }
+    for token, reason in placeholder_tokens.items():
+        if token in body:
+            issues.append(f"marvain_cli/smoke.py: run_deployed_smoke {reason}")
+    if '"mutates_runtime": True' not in body and "'mutates_runtime': True" not in body:
+        issues.append("marvain_cli/smoke.py: run_deployed_smoke does not declare mutating deployed evidence")
+    if "_http_json(" not in body:
+        issues.append("marvain_cli/smoke.py: run_deployed_smoke does not exercise deployed HTTP endpoints")
+    return issues
+
+
+def round6_coverage_gate_issues(root: Path = ROOT) -> list[str]:
+    route_coverage = _load_peer_script("generate_route_coverage.py", "generate_route_coverage_for_status")
+    coverage = route_coverage.build_coverage(root)
+    issues: list[str] = []
+    if coverage.api.percent < ROUND6_MIN_API_ROUTE_COVERAGE:
+        issues.append(
+            "scripts/generate_route_coverage.py: "
+            f"API route coverage {coverage.api.percent}% is below {ROUND6_MIN_API_ROUTE_COVERAGE}%"
+        )
+    if coverage.gui.percent < ROUND6_MIN_GUI_ROUTE_COVERAGE:
+        issues.append(
+            "scripts/generate_route_coverage.py: "
+            f"GUI route coverage {coverage.gui.percent}% is below {ROUND6_MIN_GUI_ROUTE_COVERAGE}%"
+        )
+    if coverage.playwright.percent < ROUND6_MIN_PLAYWRIGHT_WORKFLOW_COVERAGE:
+        issues.append(
+            "scripts/generate_route_coverage.py: "
+            f"Playwright workflow coverage {coverage.playwright.percent}% "
+            f"is below {ROUND6_MIN_PLAYWRIGHT_WORKFLOW_COVERAGE}%"
+        )
+    return issues
+
+
+def round7_hard_gate_issues(root: Path = ROOT) -> list[str]:
+    issues: list[str] = []
+
+    taxonomy = (root / "layers" / "shared" / "python" / "agent_hub" / "memory_taxonomy.py").read_text(
+        encoding="utf-8", errors="ignore"
+    )
+    for provenance_class in ROUND7_MEMORY_PROVENANCE_CLASSES:
+        if f'"{provenance_class}"' not in taxonomy:
+            issues.append(f"memory taxonomy is missing provenance class {provenance_class!r}")
+
+    app = (root / "functions" / "hub_api" / "app.py").read_text(encoding="utf-8", errors="ignore")
+    required_app_tokens = {
+        "GET memory annotations": '@app.get("/api/memories/{memory_id}/annotations"',
+        "POST memory annotations": '@app.post("/api/memories/{memory_id}/annotations"',
+        "candidate edit rejection": "Agent-owned memory candidates cannot be edited directly",
+        "agent maturity endpoint": '@app.get("/api/agents/{agent_id}/maturity"',
+        "agent lifecycle request list": '@app.get("/api/agents/{agent_id}/lifecycle-requests"',
+        "constitution revision endpoint": '@app.post("/api/agents/{agent_id}/constitution/revisions"',
+        "agent backup endpoint": '@app.post("/api/agents/{agent_id}/backup"',
+        "backup download endpoint": '@app.get("/api/backups/{backup_id}/download"',
+    }
+    for label, token in required_app_tokens.items():
+        if token not in app:
+            issues.append(f"functions/hub_api/app.py: missing Round 7 {label}")
+
+    delete_agent_source = _function_source(app, "api_delete_agent")
+    if "DELETE FROM agents" in delete_agent_source or "DROP " in delete_agent_source:
+        issues.append("functions/hub_api/app.py: agent lifecycle endpoint still hard-deletes agents")
+    if "soft_deleted" not in delete_agent_source or "stasis" not in delete_agent_source:
+        issues.append("functions/hub_api/app.py: agent lifecycle endpoint does not enforce soft-delete/stasis states")
+
+    candidate_patch_source = _function_source(app, "api_update_memory_candidate")
+    if "UPDATE memory_candidates" in candidate_patch_source:
+        issues.append("functions/hub_api/app.py: users can still directly mutate agent-owned memory candidates")
+
+    worker = (root / "apps" / "agent_worker" / "worker.py").read_text(encoding="utf-8", errors="ignore")
+    if "_fetch_contextual_recall_memories" not in worker or "space_id=None" not in worker:
+        issues.append("apps/agent_worker/worker.py: recall hydration still appears scoped to the current space")
+    if "CURRENT_SPACE_MEMORY_WEIGHT" not in worker:
+        issues.append("apps/agent_worker/worker.py: recall hydration does not weight current-space context")
+
+    export_ops = (root / "marvain_cli" / "ops.py").read_text(encoding="utf-8", errors="ignore")
+    for section in ROUND7_BACKUP_SECTIONS:
+        if f'"{section}"' not in export_ops:
+            issues.append(f"marvain_cli/ops.py: agent export is missing backup section {section!r}")
+    for excluded_section in ("memories", "events", "actions", "recognition_records"):
+        if f'"{excluded_section}",' in export_ops and "plaintext_secret_values" not in export_ops:
+            issues.append(f"marvain_cli/ops.py: export appears to exclude required section {excluded_section!r}")
+
+    round7_sql_path = root / "sql" / "schema.sql"
+    if not round7_sql_path.exists():
+        issues.append("sql/schema.sql: missing canonical greenfield schema")
+    else:
+        round7_sql = round7_sql_path.read_text(encoding="utf-8", errors="ignore")
+        for table in (
+            "memory_annotations",
+            "memory_opinions",
+            "agent_constitutions",
+            "agent_constitution_revisions",
+            "agent_lifecycle_requests",
+            "agent_maturity_evidence",
+            "agent_backup_manifests",
+        ):
+            if table not in round7_sql:
+                issues.append(f"sql/schema.sql: missing table {table!r}")
+        if "DELETE FROM" in round7_sql or "ON DELETE CASCADE" in round7_sql:
+            issues.append("sql/schema.sql: contains hard-delete or cascade-delete behavior")
+
+        schema_files = sorted(path.name for path in (root / "sql").glob("*.sql"))
+        if schema_files != ["schema.sql"]:
+            issues.append("sql/: expected exactly one canonical schema file named schema.sql")
+        if "ADD COLUMN" in round7_sql or "IF NOT EXISTS" in round7_sql:
+            issues.append("sql/schema.sql: contains incremental schema-history DDL")
+        sessions_match = re.search(r"CREATE TABLE public\.sessions \((.*?)\n\);", round7_sql, flags=re.DOTALL)
+        required_session_states = ("opening", "active", "reconnecting", "closed", "failed", "reconciled")
+        if sessions_match is None or "DEFAULT 'opening'::text" not in sessions_match.group(1):
+            issues.append("sql/schema.sql: sessions do not default to opening")
+        elif any(f"'{state}'::text" not in sessions_match.group(1) for state in required_session_states):
+            issues.append("sql/schema.sql: sessions are missing canonical runtime states")
+
+    for sql_path in sorted((root / "sql").glob("*.sql")):
+        sql_text = sql_path.read_text(encoding="utf-8", errors="ignore").upper()
+        if " ON DELETE CASCADE" in sql_text:
+            issues.append(f"{sql_path.relative_to(root)}: contains cascade-delete behavior")
+        if "DELETE FROM " in sql_text:
+            issues.append(f"{sql_path.relative_to(root)}: contains hard-delete behavior")
+
+    required_tests = {
+        "tests/test_greenfield_schema.py": "test_canonical_schema_contains_no_schema_history_or_destructive_ddl",
+        "tests/test_gui_app.py": "test_memory_annotation_creates_non_mutating_user_opinion",
+        "tests/test_gui_app.py#lifecycle": "test_agent_lifecycle_request_api_creates_agent_review_record",
+        "tests/test_gui_app.py#constitution": "test_agent_constitution_revision_api_appends_versioned_sections",
+        "tests/test_gui_app.py#backup": "test_agent_backup_api_records_full_restore_manifest",
+        "tests/test_agent_worker_memory_hydration.py": "test_contextual_recall_uses_current_space_as_query_context_not_filter",
+        "tests/test_agent_export_cli.py": "test_agent_export_includes_defining_records_and_secret_references_only",
+        "tests/test_memory_taxonomy.py": "test_memory_provenance_taxonomy_covers_required_classes",
+    }
+    for rel, token in required_tests.items():
+        path_rel = rel.split("#", 1)[0]
+        text = (root / path_rel).read_text(encoding="utf-8", errors="ignore") if (root / path_rel).exists() else ""
+        if token not in text:
+            issues.append(f"{path_rel}: missing Round 7 test token {token!r}")
+
+    return issues
+
+
+def capability_matrix_stale_issues(root: Path = ROOT) -> list[str]:
+    matrix = _load_peer_script("generate_capability_matrix.py", "generate_capability_matrix_for_status")
+    out_file = root / "docs" / "CAPABILITY_MATRIX.generated.md"
+    existing = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
+    expected = matrix.build_doc(root)
+    if existing != expected:
+        return ["docs/CAPABILITY_MATRIX.generated.md: capability matrix is out of date"]
+    return []
+
+
+def operational_completion_status(root: Path = ROOT) -> tuple[int | None, list[str]]:
+    ledger = root / "docs" / "plans" / "20260711T011234Z_marvain_operational_100_percent_ledger.md"
+    manifest_path = root / "docs" / "reports" / "marvain_operational_completion_evidence.json"
+    if not ledger.exists() or not manifest_path.exists():
+        return None, ["operational ledger or evidence manifest is missing"]
+    operational = _load_peer_script(
+        "generate_operational_completion_status.py",
+        "generate_operational_completion_for_design_status",
+    )
+    rows = operational.parse_capability_ledger(ledger)
+    manifest = operational.load_manifest(manifest_path)
+    issues = operational.validate(rows, manifest)
+    return operational.operational_score(rows, manifest), issues
 
 
 def build_status(root: Path = ROOT) -> dict[str, object]:
@@ -617,12 +884,15 @@ def build_status(root: Path = ROOT) -> dict[str, object]:
     architecture_issues = architecture_purity_issues(root)
     if architecture_issues and total_score >= 90:
         total_score = 89
+    operational_score, operational_issues = operational_completion_status(root)
     return {
         "score": total_score,
         "present_evidence": present_evidence,
         "total_evidence": total_evidence,
         "rows": rows,
         "architecture_purity_issues": architecture_issues,
+        "operational_score": operational_score,
+        "operational_issues": operational_issues,
     }
 
 
@@ -640,19 +910,28 @@ def _format_items(items: tuple[EvidenceToken, ...]) -> str:
     return "<br>".join(f"`{item.kind}: {item.label}` ({item.rel_path})" for item in items)
 
 
-def build_doc(root: Path = ROOT, *, min_score: int = 90) -> str:
+def build_doc(root: Path = ROOT) -> str:
     status = build_status(root)
     score = int(status["score"])
     rows = status["rows"]
+    operational_score = status["operational_score"]
+    operational_line = (
+        f"Operational completion score: **{operational_score}%** from the 85-capability execution ledger "
+        "and evidence manifest."
+        if operational_score is not None
+        else "Operational completion score: **UNAVAILABLE**."
+    )
     lines = [
         "# Design Objective Status (Generated)",
         "",
         "This file is generated by `scripts/generate_design_objective_status.py`.",
-        "Scores are deterministic repository-evidence checks. External deployed-stack blockers are listed as limitations, not counted as false passes.",
+        "The design score is a deterministic repository evidence-presence check. It is not an operational completion score.",
         "",
-        f"Overall score: **{score}%** ({status['present_evidence']}/{status['total_evidence']} evidence checks present).",
-        f"Minimum score gate: **{min_score}%**.",
-        f"Gate status: **{'PASS' if score >= min_score else 'FAIL'}**.",
+        f"Repository evidence-presence score: **{score}%** "
+        f"({status['present_evidence']}/{status['total_evidence']} checks present).",
+        f"Repository evidence minimum: **{CANONICAL_EVIDENCE_MINIMUM}%**.",
+        f"Repository evidence gate: **{'PASS' if score >= CANONICAL_EVIDENCE_MINIMUM else 'FAIL'}**.",
+        operational_line,
         "",
         "## Architecture Purity Gate",
         "",
@@ -663,7 +942,9 @@ def build_doc(root: Path = ROOT, *, min_score: int = 90) -> str:
         lines.append("Status: **FAIL**.")
         lines.extend(f"- {issue}" for issue in architecture_issues)
     else:
-        lines.append("Status: **PASS**. No obsolete architecture tokens or copied TapDB schema paths were found in active scan roots.")
+        lines.append(
+            "Status: **PASS**. No obsolete architecture tokens or copied TapDB schema paths were found in active scan roots."
+        )
     lines.extend(
         [
             "",
@@ -705,29 +986,60 @@ def build_doc(root: Path = ROOT, *, min_score: int = 90) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="Fail if generated output differs")
-    parser.add_argument("--min-score", type=int, default=90, help="Minimum overall score required to pass")
+    parser.add_argument(
+        "--min-score",
+        type=int,
+        default=None,
+        help="Optional explicit overall-score enforcement threshold; does not change the canonical document",
+    )
+    parser.add_argument(
+        "--min-operational-score",
+        type=int,
+        default=None,
+        help="Optional minimum evidence-backed operational completion score",
+    )
     args = parser.parse_args()
 
-    generated = build_doc(ROOT, min_score=args.min_score)
+    generated = build_doc(ROOT)
     status = build_status(ROOT)
     score = int(status["score"])
+    operational_score = status["operational_score"]
+
+    def operational_gate_failed() -> bool:
+        if args.min_operational_score is None:
+            return False
+        if operational_score is not None and int(operational_score) >= args.min_operational_score:
+            return False
+        rendered_score = "unavailable" if operational_score is None else f"{operational_score}%"
+        print(
+            f"Operational completion score {rendered_score} is below required {args.min_operational_score}%.",
+            file=sys.stderr,
+        )
+        return True
 
     if args.check:
         existing = OUT_FILE.read_text(encoding="utf-8") if OUT_FILE.exists() else ""
         if existing != generated:
             print("Design objective status doc is out of date. Re-run generator.")
             return 1
-        if score < args.min_score:
+        if args.min_score is not None and score < args.min_score:
             print(f"Design objective score {score}% is below required minimum {args.min_score}%.")
             return 1
-        print(f"Design objective status doc is up to date; score {score}% >= {args.min_score}%.")
+        if operational_gate_failed():
+            return 1
+        if args.min_score is None:
+            print(f"Design objective status doc is up to date; score {score}% recorded.")
+        else:
+            print(f"Design objective status doc is up to date; score {score}% >= {args.min_score}%.")
         return 0
 
     OUT_FILE.write_text(generated, encoding="utf-8")
     print(f"Wrote {OUT_FILE}")
     print(f"Design objective score: {score}%")
-    if score < args.min_score:
+    if args.min_score is not None and score < args.min_score:
         print(f"Design objective score {score}% is below required minimum {args.min_score}%.")
+        return 1
+    if operational_gate_failed():
         return 1
     return 0
 

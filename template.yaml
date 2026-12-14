@@ -18,6 +18,40 @@ Parameters:
   PlannerModel:
     Type: String
     Default: gpt-4.1-mini
+  MarvainV4BindingsSecretArn:
+    Type: String
+    Description: Existing Secrets Manager ARN containing the Hub 4.x bindings JSON.
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+  OperationalDbSecretArn:
+    Type: String
+    Description: Marvain Data API login for operational tables only. Keep the Aurora owner out of Lambda.
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+  TapdbRuntimeSecretArn:
+    Type: String
+    Description: Provisioned TapDB runtime credential for the Marvain database, separate from its owner.
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+  TapdbGraphReaderSubjects:
+    Type: String
+    Default: ''
+    Description: Comma-separated Cognito subjects granted read access across all Marvain agents. Empty grants no access.
+  TapdbRuntimeUsername:
+    Type: String
+    Description: Native TapDB runtime principal registered for this deployment.
+    AllowedPattern: '^[a-z_][a-z0-9_]{0,62}$'
+  OpenAIEmbedModel:
+    Type: String
+    Description: OpenAI embedding model used for memory creation.
+    Default: text-embedding-3-small
+    MinLength: 1
+  DotEventsMode:
+    Type: String
+    Description: Explicit dot event delivery mode for the writer.
+    AllowedValues: ["enabled", "disabled"]
+  DotEventsSecretArn:
+    Type: String
+    Description: Explicit existing Secrets Manager ARN for dot event delivery; leave empty when events are disabled.
+    Default: ""
+    AllowedPattern: '^$|^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
 
   MaxSpacesPerAgent:
     Type: String
@@ -25,8 +59,45 @@ Parameters:
 
   LiveKitUrl:
     Type: String
-    Description: LiveKit server URL (e.g. wss://your.livekit.host or https://...). Leave empty to disable LiveKit token minting.
-    Default: ""
+    Description: Required LiveKit WebSocket server URL used by the Hub and agent worker.
+    AllowedPattern: '^wss://.+'
+
+  OpenAICredentialsSecretArn:
+    Type: String
+    Description: Required pre-provisioned Secrets Manager ARN containing the OpenAI api_key.
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+
+  LiveKitCredentialsSecretArn:
+    Type: String
+    Description: Required pre-provisioned Secrets Manager ARN containing LiveKit api_key and api_secret.
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+
+  RecognitionImageUri:
+    Type: String
+    Description: Exact tagged voice recognition image pinned by ECR digest
+  RecognitionAgentId:
+    Type: String
+    Description: Existing agent authorized for this recognition queue
+  AgentWorkerImageUri:
+    Type: String
+    Description: Required ECR image URI pinned by sha256 digest for the Marvain agent worker.
+    AllowedPattern: '^.+\.dkr\.ecr\..+\.amazonaws\.com(?:\.cn)?/.+@sha256:[a-f0-9]{64}$'
+
+  AgentWorkerVersion:
+    Type: String
+    Description: Required immutable source/release identity embedded in worker health evidence.
+    MinLength: 1
+
+  AgentWorkerHubDeviceTokenSecretArn:
+    Type: String
+    Description: Required Secrets Manager ARN whose JSON device_token field authenticates worker writes to the Hub.
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+
+  AgentWorkerDesiredCount:
+    Type: Number
+    Description: Explicit number of ECS Fargate agent-worker tasks; use 0 only before the Hub device token is provisioned.
+    MinValue: 0
+    MaxValue: 10
 
   ApiDeploymentVersion:
     Type: String
@@ -46,32 +117,52 @@ Parameters:
       - "false"
     Default: "false"
 
+  AuthAllowedEmailDomains:
+    Type: String
+    Description: Explicit comma-separated domains permitted for verified human sign-in.
+
   GuiCallbackUrls:
     Type: CommaDelimitedList
     Description: Allowed Cognito callback URLs for the (local) GUI OAuth flow
-    Default: "http://localhost:8084/auth/callback,https://localhost:8084/auth/callback"
+    Default: "https://localhost:8084/auth/callback"
 
   GuiLogoutUrls:
     Type: CommaDelimitedList
     Description: Allowed Cognito logout URLs for the (local) GUI OAuth flow
-    Default: "http://localhost:8084/logged-out,https://localhost:8084/logged-out"
+    Default: "https://localhost:8084/logged-out"
+
+  ArtifactCorsAllowedOrigins:
+    Type: CommaDelimitedList
+    Description: Explicit browser origins allowed to upload verified artifacts directly to S3.
+
+Rules:
+  DotEventsConfiguration:
+    Assertions:
+      - Assert: !Or [!Equals [!Ref DotEventsMode, "disabled"], !Not [!Equals [!Ref DotEventsSecretArn, ""]]]
+        AssertDescription: DotEventsSecretArn is required when dot events are enabled.
+      - Assert: !Or [!Equals [!Ref DotEventsMode, "enabled"], !Equals [!Ref DotEventsSecretArn, ""]]
+        AssertDescription: DotEventsSecretArn must be empty when dot events are disabled.
 
 Conditions:
   IsDeploymentV1: !Equals [!Ref ApiDeploymentVersion, "1"]
   IsDeploymentV2: !Equals [!Ref ApiDeploymentVersion, "2"]
   HasCognitoDomainPrefix: !Not [!Equals [!Ref CognitoDomainPrefix, ""]]
   GoogleAuthEnabled: !Equals [!Ref EnableGoogleAuth, "true"]
-  GoogleAuthDisabled: !Equals [!Ref EnableGoogleAuth, "false"]
+  AgentWorkerEnabled: !Not [!Equals [!Ref AgentWorkerDesiredCount, 0]]
+  DotEventsEnabled: !Equals [!Ref DotEventsMode, "enabled"]
 
 Globals:
   Function:
-    Runtime: python3.11
+    PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AWS::StackName}-lambda-boundary
     Timeout: 30
     MemorySize: 512
     Tracing: Active
+    Tags:
+      project: marvain
     Environment:
       Variables:
         STAGE: !Ref StageName
+        AUTH_ALLOWED_EMAIL_DOMAINS: !Ref AuthAllowedEmailDomains
 
 Resources:
   # -----------------------------
@@ -126,6 +217,62 @@ Resources:
       SubnetId: !Ref PrivateSubnetB
       RouteTableId: !Ref PrivateRouteTable
 
+  HubInternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  HubVpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref HubVpc
+      InternetGatewayId: !Ref HubInternetGateway
+
+  AgentWorkerPublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HubVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.20.10.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-agent-worker-a
+
+  AgentWorkerPublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref HubVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.20.11.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-agent-worker-b
+
+  AgentWorkerPublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref HubVpc
+
+  AgentWorkerInternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: HubVpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref AgentWorkerPublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref HubInternetGateway
+
+  AgentWorkerPublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AgentWorkerPublicSubnetA
+      RouteTableId: !Ref AgentWorkerPublicRouteTable
+
+  AgentWorkerPublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AgentWorkerPublicSubnetB
+      RouteTableId: !Ref AgentWorkerPublicRouteTable
+
   DbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -137,6 +284,36 @@ Resources:
     Properties:
       GroupDescription: !Sub ${AWS::StackName} TapDB writer SG
       VpcId: !Ref HubVpc
+
+  HubNatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: HubVpcGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  HubNatGateway:
+    Type: AWS::EC2::NatGateway
+    DependsOn: HubVpcGatewayAttachment
+    Properties:
+      AllocationId: !GetAtt HubNatEip.AllocationId
+      SubnetId: !Ref AgentWorkerPublicSubnetA
+
+  PrivateInternetRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref HubNatGateway
+
+  AgentWorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub ${AWS::StackName} agent worker egress-only SG
+      VpcId: !Ref HubVpc
+      SecurityGroupEgress:
+        - Description: Outbound LiveKit, OpenAI, and Hub traffic
+          IpProtocol: -1
+          CidrIp: 0.0.0.0/0
 
   DbIngressFromTapdbWriter:
     Type: AWS::EC2::SecurityGroupIngress
@@ -155,6 +332,15 @@ Resources:
       FromPort: 443
       ToPort: 443
       SourceSecurityGroupId: !Ref TapdbWriterSecurityGroup
+
+  AgentWorkerEndpointIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref TapdbWriterSecurityGroup
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref AgentWorkerSecurityGroup
 
   SecretsManagerVpcEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -200,26 +386,11 @@ Resources:
         PasswordLength: 40
         ExcludePunctuation: true
 
-  OpenAISecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub ${AWS::StackName}/openai
-      Description: Store your OpenAI API key as {"api_key":"..."}
-      SecretString: '{"api_key":"REPLACE_ME"}'
-
-  LiveKitSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub ${AWS::StackName}/livekit
-      Description: Store your LiveKit credentials as {"api_key":"...","api_secret":"..."}
-      SecretString: '{"api_key":"REPLACE_ME","api_secret":"REPLACE_ME"}'
-
   GoogleOAuthSecret:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: !Sub ${AWS::StackName}/google-oauth
-      Description: Store your Google OAuth credentials as {"client_id":"...","client_secret":"..."} for Cognito federation
-      SecretString: '{"client_id":"REPLACE_ME","client_secret":"REPLACE_ME"}'
+      Description: Populate explicitly with Google OAuth credentials as {"client_id":"...","client_secret":"..."} before enabling federation.
 
   # -----------------------------
   # Aurora PostgreSQL Serverless v2 + Data API
@@ -257,6 +428,23 @@ Resources:
     Properties:
       VersioningConfiguration:
         Status: Enabled
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - Content-Type
+              - x-amz-checksum-sha256
+              - x-amz-meta-sha256
+              - x-amz-sdk-checksum-algorithm
+            AllowedMethods:
+              - GET
+              - HEAD
+              - PUT
+            AllowedOrigins: !Ref ArtifactCorsAllowedOrigins
+            ExposedHeaders:
+              - ETag
+              - x-amz-checksum-sha256
+              - x-amz-version-id
+            MaxAge: 300
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -308,7 +496,7 @@ Resources:
   RecognitionQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 60
+      VisibilityTimeout: 720
 
   IntegrationQueue:
     Type: AWS::SQS::Queue
@@ -327,6 +515,26 @@ Resources:
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt TapdbWriterDlq.Arn
         maxReceiveCount: 3
+
+  SemanticOutboxDispatcherInvocationDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  OAuthTransactionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: state
+          AttributeType: S
+      KeySchema:
+        - AttributeName: state
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
 
   # -----------------------------
   # WebSocket connection registry
@@ -390,7 +598,7 @@ Resources:
       LayerName: !Sub ${AWS::StackName}-shared
       ContentUri: layers/shared/
       CompatibleRuntimes:
-        - python3.11
+        - python3.12
 
   # -----------------------------
   # REST API (Hub)
@@ -399,42 +607,159 @@ Resources:
     Type: AWS::ApiGateway::RestApi
     Properties:
       Name: !Sub ${AWS::StackName}-hub-api
+      BinaryMediaTypes:
+        - multipart/form-data
+        - application/octet-stream
+        - audio/webm
+        - video/webm
+        - image/jpeg
       EndpointConfiguration:
         Types:
           - REGIONAL
 
+  RecognitionVoiceFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      SkipBuild: true
+    Properties:
+      PackageType: Image
+      ImageUri: !Ref RecognitionImageUri
+      Architectures: [x86_64]
+      MemorySize: 2048
+      Timeout: 120
+      Environment:
+        Variables:
+          DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
+          DB_NAME: !Ref DbName
+          ARTIFACT_BUCKET: !Ref ArtifactBucket
+          RECOGNITION_AGENT_ID: !Ref RecognitionAgentId
+          VOICE_MATCH_THRESHOLD: '0.35'
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - S3ReadPolicy:
+            BucketName: !Ref ArtifactBucket
+        - SQSPollerPolicy:
+            QueueName: !GetAtt RecognitionQueue.QueueName
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt AuroraCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref OperationalDbSecretArn
+      Events:
+        Capture:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt RecognitionQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  RecognitionDogFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      SkipBuild: true
+    Properties:
+      PackageType: Image
+      ImageUri: !Ref RecognitionImageUri
+      ImageConfig:
+        Command: [dog_handler.handler]
+      Architectures: [x86_64]
+      MemorySize: 3072
+      Timeout: 120
+      Environment:
+        Variables:
+          ARTIFACT_BUCKET: !Ref ArtifactBucket
+          DOG_DETECTION_THRESHOLD: '0.5'
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action: [s3:GetObject, s3:GetObjectVersion]
+              Resource: !Sub ${ArtifactBucket.Arn}/private-dogs/*
+
+  DogRecognitionWorkflow:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub ${AWS::StackName}-dog-recognition
+      Type: STANDARD
+      Definition:
+        StartAt: RecognizeDogs
+        States:
+          RecognizeDogs:
+            Type: Task
+            Resource: !GetAtt RecognitionDogFunction.Arn
+            End: true
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref RecognitionDogFunction
+
   HubApiFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/hub_api/
       Handler: lambda_handler.handler
       Layers:
         - !Ref SharedLayer
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref TapdbWriterSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnetA
+          - !Ref PrivateSubnetB
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           TRANSCRIPT_QUEUE_URL: !Ref TranscriptQueue
           ACTION_QUEUE_URL: !Ref ActionQueue
+          REKOGNITION_FACE_THRESHOLD: '98'
+          RECOGNITION_EXECUTION_MODE: lambda_on_demand
           RECOGNITION_QUEUE_URL: !Ref RecognitionQueue
+          DOG_RECOGNITION_STATE_MACHINE_ARN: !Ref DogRecognitionWorkflow
+          DOG_MATCH_SIMILARITY: '0.70'
+          DOG_MATCH_MARGIN: '0.05'
           TAPDB_WRITER_QUEUE_URL: !Ref TapdbWriterQueue
+          MARVAIN_TAPDB_CONFIG_SOURCE: hosted
+          MARVAIN_TAPDB_GRAPH_READER_SUBJECTS: !Ref TapdbGraphReaderSubjects
+          SEMANTIC_OUTBOX_DISPATCHER_FUNCTION_NAME: !Ref SemanticOutboxDispatcherFunction
           INTEGRATION_QUEUE_URL: !Ref IntegrationQueue
           AUDIT_BUCKET: !Ref AuditBucket
           ARTIFACT_BUCKET: !Ref ArtifactBucket
+          MARVAIN_V4_BINDINGS_SECRET_ARN: !Ref MarvainV4BindingsSecretArn
+          TAPDB_DB_HOST: !GetAtt AuroraCluster.Endpoint.Address
+          TAPDB_DB_PORT: !GetAtt AuroraCluster.Endpoint.Port
+          TAPDB_DB_SECRET_ARN: !Ref TapdbRuntimeSecretArn
+          TAPDB_DB_NAME: !Ref DbName
+          TAPDB_SSLROOTCERT: /opt/python/agent_hub/certs/rds-ca-bundle.pem
+          TAPDB_DB_USERNAME: !Ref TapdbRuntimeUsername
+          TAPDB_CLUSTER_IDENTIFIER: !Ref AuroraCluster
+          MARVAIN_TAPDB_CONFIG_PATH: /tmp/marvain-tapdb.json
+          MARVAIN_TAPDB_TEMPLATE_ROOT: /opt/tapdb_templates
+          MERIDIAN_DOMAIN_CODE: V
+          TAPDB_OWNER_REPO: marvain
+          OPENAI_EMBED_MODEL: !Ref OpenAIEmbedModel
+          MARVAIN_MEMORY_CLASSIFIER_PROVIDER: openai
+          MARVAIN_MEMORY_CLASSIFIER_MODEL: !Ref PlannerModel
           ADMIN_SECRET_ARN: !Ref AdminApiKeySecret
-          OPENAI_SECRET_ARN: !Ref OpenAISecret
+          OPENAI_SECRET_ARN: !Ref OpenAICredentialsSecretArn
           LIVEKIT_URL: !Ref LiveKitUrl
-          LIVEKIT_SECRET_ARN: !Ref LiveKitSecret
+          LIVEKIT_AGENT_NAME: !Sub '${AWS::StackName}-${AWS::Region}-${AWS::AccountId}'
+          LIVEKIT_SECRET_ARN: !Ref LiveKitCredentialsSecretArn
           # Cognito settings
+          MARVAIN_OAUTH_TRANSACTIONS_TABLE: !Ref OAuthTransactionsTable
           COGNITO_REGION: !Ref AWS::Region
           COGNITO_USER_POOL_ID: !Ref CognitoUserPool
-          COGNITO_APP_CLIENT_ID: !If [GoogleAuthEnabled, !Ref CognitoUserPoolClientGoogle, !Ref CognitoUserPoolClientNative]
+          COGNITO_APP_CLIENT_ID: !Ref CognitoUserPoolClientNative
           COGNITO_DOMAIN: !If
             - HasCognitoDomainPrefix
             - !Sub ${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com
             - !Sub marvain-${StageName}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com
           COGNITO_REDIRECT_URI: !Sub https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/auth/callback
+          PUBLIC_BASE_URL: !Sub https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
           COGNITO_IDENTITY_PROVIDER: !If [GoogleAuthEnabled, "Google", ""]
           SESSION_SECRET_ARN: !Ref SessionSecret
           STACK_NAME: !Ref AWS::StackName
@@ -446,11 +771,41 @@ Resources:
           MAX_SPACES_PER_AGENT: !Ref MaxSpacesPerAgent
       Policies:
         - AWSLambdaBasicExecutionRole
+        - VPCAccessPolicy: {}
+        - Statement:
+            - Effect: Allow
+              Action: cognito-idp:ListUsers
+              Resource: !GetAtt CognitoUserPool.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt OAuthTransactionsTable.Arn
+            - Effect: Allow
+              Action: s3:GetObjectVersion
+              Resource:
+                - !Sub ${ArtifactBucket.Arn}/private-recognition/*
+                - !Sub ${ArtifactBucket.Arn}/private-dogs/*
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource:
+                - !GetAtt SemanticOutboxDispatcherFunction.Arn
+            - Effect: Allow
+              Action: states:StartExecution
+              Resource: !Ref DogRecognitionWorkflow
+            - Effect: Allow
+              Action: states:DescribeExecution
+              Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${AWS::StackName}-dog-recognition:*
         - DynamoDBCrudPolicy:
             TableName: !Ref WsConnectionsTable
         - DynamoDBCrudPolicy:
             TableName: !Ref WsSubscriptionsTable
         - Statement:
+            - Effect: Allow
+              Action:
+                - rekognition:DetectFaces
+                - rekognition:CompareFaces
+              Resource: '*'
             - Effect: Allow
               Action:
                 - rds-data:ExecuteStatement
@@ -463,10 +818,12 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
+                - !Ref MarvainV4BindingsSecretArn
+                - !Ref TapdbRuntimeSecretArn
                 - !Ref AdminApiKeySecret
-                - !Ref OpenAISecret
-                - !Ref LiveKitSecret
+                - !Ref OpenAICredentialsSecretArn
+                - !Ref LiveKitCredentialsSecretArn
                 - !Ref SessionSecret
                 - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}/integrations/*
             - Effect: Allow
@@ -625,11 +982,360 @@ Resources:
           ThrottlingRateLimit: 100
 
   # -----------------------------
-  # Planner (deliberative loop)
+  # LiveKit agent worker (ECS Fargate, outbound only)
+  # -----------------------------
+  AgentWorkerCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub ${AWS::StackName}-agent-worker
+      Tags:
+        - Key: project
+          Value: marvain
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  AgentWorkerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ecs-tasks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadAgentWorkerSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref OpenAICredentialsSecretArn
+                  - !Ref LiveKitCredentialsSecretArn
+                  - !Ref AgentWorkerHubDeviceTokenSecretArn
+
+  AgentWorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ecs-tasks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Policies:
+        - PolicyName: ReadCameraFrames
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${ArtifactBucket.Arn}/visual/*
+
+  AgentWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub /aws/ecs/${AWS::StackName}/agent-worker
+      RetentionInDays: 30
+
+  AgentWorkerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${AWS::StackName}-agent-worker
+      Tags:
+        - Key: project
+          Value: marvain
+      Cpu: '1024'
+      Memory: '2048'
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt AgentWorkerExecutionRole.Arn
+      TaskRoleArn: !GetAtt AgentWorkerTaskRole.Arn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: agent-worker
+          Image: !Ref AgentWorkerImageUri
+          Essential: true
+          Environment:
+            - Name: ENV_FILE
+              Value: /dev/null
+            - Name: LIVEKIT_URL
+              Value: !Ref LiveKitUrl
+            - Name: LIVEKIT_AGENT_NAME
+              Value: !Sub '${AWS::StackName}-${AWS::Region}-${AWS::AccountId}'
+            - Name: HUB_API_BASE
+              Value: !Sub https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
+            - Name: MARVAIN_WORKER_VERSION
+              Value: !Ref AgentWorkerVersion
+            - Name: MARVAIN_MEMORY_CLASSIFIER_PROVIDER
+              Value: openai
+            - Name: MARVAIN_MEMORY_CLASSIFIER_MODEL
+              Value: !Ref PlannerModel
+            - Name: OPENAI_REALTIME_MODEL
+              Value: gpt-realtime
+            - Name: OPENAI_VOICE
+              Value: marin
+            - Name: OPENAI_VISION_MODEL
+              Value: gpt-4.1-mini
+            - Name: ARTIFACT_BUCKET
+              Value: !Ref ArtifactBucket
+            - Name: AWS_DEFAULT_REGION
+              Value: !Ref AWS::Region
+          Secrets:
+            - Name: OPENAI_API_KEY
+              ValueFrom: !Sub '${OpenAICredentialsSecretArn}:api_key::'
+            - Name: LIVEKIT_API_KEY
+              ValueFrom: !Sub '${LiveKitCredentialsSecretArn}:api_key::'
+            - Name: LIVEKIT_API_SECRET
+              ValueFrom: !Sub '${LiveKitCredentialsSecretArn}:api_secret::'
+            - Name: HUB_DEVICE_TOKEN
+              ValueFrom: !Sub '${AgentWorkerHubDeviceTokenSecretArn}:device_token::'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref AgentWorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - >-
+                python -c "import pathlib,sys; sys.exit(0 if b'worker.py' in pathlib.Path('/proc/1/cmdline').read_bytes() else 1)"
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+          StopTimeout: 30
+
+  AgentWorkerService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - HubApiStage
+      - AgentWorkerInternetRoute
+    Properties:
+      ServiceName: !Sub ${AWS::StackName}-agent-worker
+      Cluster: !Ref AgentWorkerCluster
+      TaskDefinition: !Ref AgentWorkerTaskDefinition
+      LaunchType: FARGATE
+      PlatformVersion: 1.4.0
+      DesiredCount: !Ref AgentWorkerDesiredCount
+      EnableECSManagedTags: true
+      EnableExecuteCommand: false
+      PropagateTags: SERVICE
+      Tags:
+        - Key: project
+          Value: marvain
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups:
+            - !Ref AgentWorkerSecurityGroup
+          Subnets:
+            - !Ref AgentWorkerPublicSubnetA
+            - !Ref AgentWorkerPublicSubnetB
+
+  AgentWorkerRunningTaskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: AgentWorkerEnabled
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-agent-worker-running-task
+      AlarmDescription: Agent worker running task count is below the explicitly configured desired count.
+      Namespace: ECS/ContainerInsights
+      MetricName: RunningTaskCount
+      Dimensions:
+        - Name: ClusterName
+          Value: !Ref AgentWorkerCluster
+        - Name: ServiceName
+          Value: !GetAtt AgentWorkerService.Name
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: !Ref AgentWorkerDesiredCount
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+
+  # -----------------------------
+  # Semantic outbox delivery
+  # -----------------------------
+  SemanticOutboxDispatcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: python3.12
+      CodeUri: functions/semantic_outbox_dispatcher/
+      Handler: handler.handler
+      Timeout: 60
+      MemorySize: 512
+      Layers:
+        - !Ref SharedLayer
+      Environment:
+        Variables:
+          DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
+          DB_NAME: !Ref DbName
+          TAPDB_WRITER_QUEUE_URL: !Ref TapdbWriterQueue
+          SEMANTIC_OUTBOX_DISPATCHER_ID: !Sub ${AWS::StackName}-semantic-outbox-dispatcher
+          SEMANTIC_OUTBOX_BATCH_SIZE: "25"
+          SEMANTIC_OUTBOX_LEASE_SECONDS: "120"
+          SEMANTIC_OUTBOX_MAX_ATTEMPTS: "5"
+          SEMANTIC_OUTBOX_RETRY_SECONDS: "60"
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - rds-data:ExecuteStatement
+                - rds-data:BeginTransaction
+                - rds-data:CommitTransaction
+                - rds-data:RollbackTransaction
+              Resource:
+                - !GetAtt AuroraCluster.DBClusterArn
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource:
+                - !Ref OperationalDbSecretArn
+            - Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource:
+                - !GetAtt TapdbWriterQueue.Arn
+
+  SemanticOutboxDispatcherSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Drain committed semantic outbox rows into the TapDB writer queue.
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt SemanticOutboxDispatcherFunction.Arn
+          Id: SemanticOutboxDispatcher
+          Input: '{"action":"dispatch"}'
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 2
+          DeadLetterConfig:
+            Arn: !GetAtt SemanticOutboxDispatcherInvocationDlq.Arn
+
+  SemanticOutboxDispatcherSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref SemanticOutboxDispatcherFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SemanticOutboxDispatcherSchedule.Arn
+
+  SemanticOutboxDispatcherInvocationDlqPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SemanticOutboxDispatcherInvocationDlq
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowSemanticOutboxDispatcherSchedule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt SemanticOutboxDispatcherInvocationDlq.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt SemanticOutboxDispatcherSchedule.Arn
+
+  SemanticOutboxDispatcherErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-semantic-outbox-dispatcher-errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SemanticOutboxDispatcherFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  SemanticOutboxDispatcherDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-semantic-outbox-dispatcher-dlq
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt SemanticOutboxDispatcherInvocationDlq.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  TapdbWriterDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-tapdb-writer-dlq
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt TapdbWriterDlq.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  TapdbWriterQueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-tapdb-writer-queue-age
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt TapdbWriterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 300
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  # -----------------------------
+  # TapDB writer and planner
   # -----------------------------
   TapdbWriterFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/tapdb_writer/
       Handler: handler.handler
       Timeout: 60
@@ -646,11 +1352,19 @@ Resources:
         Variables:
           TAPDB_DB_HOST: !GetAtt AuroraCluster.Endpoint.Address
           TAPDB_DB_PORT: !GetAtt AuroraCluster.Endpoint.Port
-          TAPDB_DB_SECRET_ARN: !Ref DbCredentialsSecret
+          TAPDB_DB_SECRET_ARN: !Ref TapdbRuntimeSecretArn
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           TAPDB_DB_NAME: !Ref DbName
-          MERIDIAN_DOMAIN_CODE: MVN
+          TAPDB_SSLROOTCERT: /opt/python/agent_hub/certs/rds-ca-bundle.pem
+          TAPDB_DB_USERNAME: !Ref TapdbRuntimeUsername
+          TAPDB_CLUSTER_IDENTIFIER: !Ref AuroraCluster
+          MARVAIN_TAPDB_CONFIG_PATH: /tmp/marvain-tapdb.json
+          MARVAIN_TAPDB_TEMPLATE_ROOT: /opt/tapdb_templates
+          MERIDIAN_DOMAIN_CODE: V
           TAPDB_OWNER_REPO: marvain
           MARVAIN_METRICS_NAMESPACE: "Marvain"
+          MARVAIN_DOT_EVENTS_MODE: !Ref DotEventsMode
+          MARVAIN_DOT_EVENTS_SECRET_ARN: !Ref DotEventsSecretArn
       Policies:
         - AWSLambdaBasicExecutionRole
         - VPCAccessPolicy: {}
@@ -661,7 +1375,14 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref TapdbRuntimeSecretArn
+                - !Ref OperationalDbSecretArn
+            - !If
+              - DotEventsEnabled
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DotEventsSecretArn
+              - !Ref AWS::NoValue
       Events:
         TapdbWriterQueueEvent:
           Type: SQS
@@ -674,6 +1395,7 @@ Resources:
   PlannerFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/planner/
       Handler: handler.handler
       Timeout: 60
@@ -683,13 +1405,13 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           ACTION_QUEUE_URL: !Ref ActionQueue
           TAPDB_WRITER_QUEUE_URL: !Ref TapdbWriterQueue
           INTEGRATION_QUEUE_URL: !Ref IntegrationQueue
           AUDIT_BUCKET: !Ref AuditBucket
-          OPENAI_SECRET_ARN: !Ref OpenAISecret
+          OPENAI_SECRET_ARN: !Ref OpenAICredentialsSecretArn
           PLANNER_MODEL: !Ref PlannerModel
           STACK_NAME: !Ref AWS::StackName
           WS_TABLE: !Ref WsConnectionsTable
@@ -716,8 +1438,8 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
-                - !Ref OpenAISecret
+                - !Ref OperationalDbSecretArn
+                - !Ref OpenAICredentialsSecretArn
                 - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}/integrations/*
             - Effect: Allow
               Action:
@@ -757,6 +1479,7 @@ Resources:
   ToolRunnerFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/tool_runner/
       Handler: handler.handler
       Timeout: 60
@@ -766,7 +1489,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           AUDIT_BUCKET: !Ref AuditBucket
           TAPDB_WRITER_QUEUE_URL: !Ref TapdbWriterQueue
@@ -795,7 +1518,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
                 - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}/integrations/*
             - Effect: Allow
               Action:
@@ -816,6 +1539,7 @@ Resources:
   GmailPollFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/gmail_poll/
       Handler: handler.handler
       Timeout: 60
@@ -825,7 +1549,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           INTEGRATION_QUEUE_URL: !Ref IntegrationQueue
           AUDIT_BUCKET: !Ref AuditBucket
@@ -845,7 +1569,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
                 - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}/integrations/*
             - Effect: Allow
               Action:
@@ -867,6 +1591,7 @@ Resources:
   ActionTimeoutSweeperFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/action_timeout_sweeper/
       Handler: handler.handler
       Timeout: 30
@@ -876,7 +1601,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           WS_TABLE: !Ref WsConnectionsTable
           WS_SUBSCRIPTIONS_TABLE: !Ref WsSubscriptionsTable
@@ -899,7 +1624,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
             - Effect: Allow
               Action:
                 - execute-api:ManageConnections
@@ -913,6 +1638,7 @@ Resources:
   RetentionSweeperFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/retention_sweeper/
       Handler: handler.handler
       Timeout: 60
@@ -922,7 +1648,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           AUDIT_BUCKET: !Ref AuditBucket
           RETENTION_SWEEPER_BATCH_SIZE: "200"
@@ -941,7 +1667,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
             - Effect: Allow
               Action:
                 - s3:PutObject
@@ -966,6 +1692,7 @@ Resources:
   WsConnectFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/ws_connect/
       Handler: handler.handler
       Layers:
@@ -984,6 +1711,7 @@ Resources:
   WsDisconnectFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/ws_disconnect/
       Handler: handler.handler
       Layers:
@@ -992,16 +1720,29 @@ Resources:
         Variables:
           WS_TABLE: !Ref WsConnectionsTable
           WS_SUBSCRIPTIONS_TABLE: !Ref WsSubscriptionsTable
+          DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
+          DB_NAME: !Ref DbName
       Policies:
         - AWSLambdaBasicExecutionRole
         - DynamoDBCrudPolicy:
             TableName: !Ref WsConnectionsTable
         - DynamoDBCrudPolicy:
             TableName: !Ref WsSubscriptionsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - rds-data:ExecuteStatement
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref OperationalDbSecretArn
 
   WsMessageFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Runtime: python3.12
       CodeUri: functions/ws_message/
       Handler: handler.handler
       Layers:
@@ -1013,12 +1754,12 @@ Resources:
           WS_AUTH_TTL_SECONDS: "3600"
           SESSION_SECRET_ARN: !Ref SessionSecret
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           ACTION_QUEUE_URL: !Ref ActionQueue
           COGNITO_REGION: !Ref AWS::Region
           COGNITO_USER_POOL_ID: !Ref CognitoUserPool
-          COGNITO_APP_CLIENT_ID: !If [GoogleAuthEnabled, !Ref CognitoUserPoolClientGoogle, !Ref CognitoUserPoolClientNative]
+          COGNITO_APP_CLIENT_ID: !Ref CognitoUserPoolClientNative
           WS_API_ENDPOINT: !Sub https://${WsApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
           MARVAIN_METRICS_NAMESPACE: "Marvain"
       Policies:
@@ -1036,7 +1777,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
                 - !Ref SessionSecret
             - Effect: Allow
               Action:
@@ -1174,6 +1915,7 @@ Resources:
         authorize_scopes: "openid email profile"
       AttributeMapping:
         email: email
+        email_verified: email_verified
         name: name
         username: sub
         given_name: given_name
@@ -1182,7 +1924,6 @@ Resources:
 
   CognitoUserPoolClientNative:
     Type: AWS::Cognito::UserPoolClient
-    Condition: GoogleAuthDisabled
     Properties:
       ClientName: !Sub ${AWS::StackName}-app
       UserPoolId: !Ref CognitoUserPool
@@ -1195,37 +1936,26 @@ Resources:
         - email
         - profile
         - aws.cognito.signin.user.admin
-      CallbackURLs: !Ref GuiCallbackUrls
-      LogoutURLs: !Ref GuiLogoutUrls
-      SupportedIdentityProviders:
-        - COGNITO
-      ExplicitAuthFlows:
-        - ALLOW_USER_PASSWORD_AUTH
-        - ALLOW_USER_SRP_AUTH
-        - ALLOW_REFRESH_TOKEN_AUTH
+      CallbackURLs:
+        Fn::Split:
+          - ","
+          - Fn::Join:
+              - ","
+              - - Fn::Join: [",", !Ref GuiCallbackUrls]
+                - !Sub 'https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/auth/callback'
 
-  CognitoUserPoolClientGoogle:
-    Type: AWS::Cognito::UserPoolClient
-    Condition: GoogleAuthEnabled
-    DependsOn:
-      - CognitoGoogleIdentityProvider
-    Properties:
-      ClientName: !Sub ${AWS::StackName}-app
-      UserPoolId: !Ref CognitoUserPool
-      GenerateSecret: false
-      AllowedOAuthFlows:
-        - code
-      AllowedOAuthFlowsUserPoolClient: true
-      AllowedOAuthScopes:
-        - openid
-        - email
-        - profile
-        - aws.cognito.signin.user.admin
-      CallbackURLs: !Ref GuiCallbackUrls
-      LogoutURLs: !Ref GuiLogoutUrls
-      SupportedIdentityProviders:
-        - COGNITO
-        - Google
+      LogoutURLs:
+        Fn::Split:
+          - ","
+          - Fn::Join:
+              - ","
+              - - Fn::Join: [",", !Ref GuiLogoutUrls]
+                - !Sub 'https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/logged-out'
+
+      SupportedIdentityProviders: !If
+        - GoogleAuthEnabled
+        - [COGNITO, !Ref CognitoGoogleIdentityProvider]
+        - [COGNITO]
       ExplicitAuthFlows:
         - ALLOW_USER_PASSWORD_AUTH
         - ALLOW_USER_SRP_AUTH
@@ -1319,6 +2049,45 @@ Resources:
       TreatMissingData: notBreaching
 
 Outputs:
+  MarvainVpcId:
+    Description: Marvain VPC for the explicitly selected dot service.
+    Value: !Ref HubVpc
+  MarvainPrivateSubnetAId:
+    Description: First private service subnet with selected outbound route.
+    Value: !Ref PrivateSubnetA
+  MarvainPrivateSubnetBId:
+    Description: Second private service subnet with selected outbound route.
+    Value: !Ref PrivateSubnetB
+  MarvainPublicSubnetAId:
+    Description: First public service subnet.
+    Value: !Ref AgentWorkerPublicSubnetA
+  MarvainPublicSubnetBId:
+    Description: Second public service subnet.
+    Value: !Ref AgentWorkerPublicSubnetB
+  MarvainSecretsEndpointSecurityGroupId:
+    Description: Secrets Manager interface endpoint security group for selected service ingress.
+    Value: !Ref TapdbWriterSecurityGroup
+  MarvainAuroraSecurityGroupId:
+    Description: Aurora security group for explicitly authorized service ingress.
+    Value: !Ref DbSecurityGroup
+  MarvainAuroraEndpoint:
+    Description: Aurora endpoint for selected service configuration.
+    Value: !GetAtt AuroraCluster.Endpoint.Address
+  MarvainAuroraPort:
+    Description: Aurora port for selected service configuration.
+    Value: !GetAtt AuroraCluster.Endpoint.Port
+  MarvainAuroraDatabaseName:
+    Description: Aurora database name for selected service configuration.
+    Value: !Ref DbName
+  MarvainAuroraSecretArn:
+    Description: Aurora owner credential for database provisioning.
+    Value: !Ref DbCredentialsSecret
+  MarvainAuroraClusterIdentifier:
+    Value: !Ref AuroraCluster
+  MarvainTapdbRuntimeUsername:
+    Value: !Ref TapdbRuntimeUsername
+  MarvainTapdbRuntimeSecretArn:
+    Value: !Ref TapdbRuntimeSecretArn
   HubRestApiBase:
     Description: Base URL for Hub REST API
     Value: !Sub https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
@@ -1335,20 +2104,26 @@ Outputs:
     Description: Secrets Manager ARN containing admin API key
     Value: !Ref AdminApiKeySecret
   OpenAISecretArn:
-    Description: Secrets Manager ARN containing OpenAI API key placeholder
-    Value: !Ref OpenAISecret
+    Description: Secrets Manager ARN containing the configured OpenAI API key
+    Value: !Ref OpenAICredentialsSecretArn
   LiveKitSecretArn:
-    Description: Secrets Manager ARN containing LiveKit API key/secret placeholder
-    Value: !Ref LiveKitSecret
+    Description: Secrets Manager ARN containing the configured LiveKit API key and secret
+    Value: !Ref LiveKitCredentialsSecretArn
   LiveKitUrl:
     Description: LiveKit server URL for media connections
     Value: !Ref LiveKitUrl
+  LiveKitAgentName:
+    Description: LiveKit responder dispatch name for this deployment
+    Value: !Sub '${AWS::StackName}-${AWS::Region}-${AWS::AccountId}'
+  OAuthTransactionsTableName:
+    Description: Single-use Marvain browser login transactions
+    Value: !Ref OAuthTransactionsTable
   DbClusterArn:
     Description: Aurora cluster ARN (Data API resourceArn)
     Value: !GetAtt AuroraCluster.DBClusterArn
   DbSecretArn:
-    Description: Aurora credentials secret ARN (Data API secretArn)
-    Value: !Ref DbCredentialsSecret
+    Description: Marvain operational login for Data API calls
+    Value: !Ref OperationalDbSecretArn
   DbName:
     Description: Database name
     Value: !Ref DbName
@@ -1364,6 +2139,12 @@ Outputs:
   TapdbWriterFunctionName:
     Description: Lambda function name for TapDB semantic writer and template seeding
     Value: !Ref TapdbWriterFunction
+  SemanticOutboxDispatcherFunctionName:
+    Description: Lambda function that drains the durable semantic outbox into the TapDB writer queue
+    Value: !Ref SemanticOutboxDispatcherFunction
+  SemanticOutboxDispatcherInvocationDlqUrl:
+    Description: Queue URL for failed EventBridge invocations of the semantic outbox dispatcher
+    Value: !Ref SemanticOutboxDispatcherInvocationDlq
   IntegrationQueueUrl:
     Description: SQS queue URL for normalized inbound integration events
     Value: !Ref IntegrationQueue
@@ -1375,7 +2156,7 @@ Outputs:
     Value: !Ref CognitoUserPool
   CognitoAppClientId:
     Description: Cognito App Client ID
-    Value: !If [GoogleAuthEnabled, !Ref CognitoUserPoolClientGoogle, !Ref CognitoUserPoolClientNative]
+    Value: !Ref CognitoUserPoolClientNative
   CognitoIdentityProvider:
     Description: Optional forced identity provider for Hosted UI authorization (e.g. Google)
     Value: !If [GoogleAuthEnabled, "Google", ""]
@@ -1392,20 +2173,32 @@ Outputs:
       - !Sub https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse
       - !Sub https://marvain-${StageName}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse
   CognitoLoginUrl:
-    Description: Cognito Hosted UI login URL (uses the first GUI callback URL)
-    Value: !If
-      - HasCognitoDomainPrefix
-      - !Sub
-          - https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/login?client_id=${ClientId}&response_type=code&scope=openid+email+profile&redirect_uri=${RedirectUri}
-          - RedirectUri: !Select [0, !Ref GuiCallbackUrls]
-            ClientId: !If [GoogleAuthEnabled, !Ref CognitoUserPoolClientGoogle, !Ref CognitoUserPoolClientNative]
-      - !Sub
-          - https://marvain-${StageName}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com/login?client_id=${ClientId}&response_type=code&scope=openid+email+profile&redirect_uri=${RedirectUri}
-          - RedirectUri: !Select [0, !Ref GuiCallbackUrls]
-            ClientId: !If [GoogleAuthEnabled, !Ref CognitoUserPoolClientGoogle, !Ref CognitoUserPoolClientNative]
+    Description: Start a one-time sign-in transaction through Marvain before redirecting to Cognito.
+    Value: !Sub https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/login
   SessionSecretArn:
     Description: Secrets Manager ARN containing session secret key
     Value: !Ref SessionSecret
+  AgentWorkerClusterName:
+    Description: ECS cluster running the Marvain LiveKit agent worker.
+    Value: !Ref AgentWorkerCluster
+  AgentWorkerServiceName:
+    Description: ECS service maintaining the explicitly configured agent worker task count.
+    Value: !GetAtt AgentWorkerService.Name
+  AgentWorkerTaskDefinitionArn:
+    Description: Pinned ECS task definition used by the agent worker service.
+    Value: !Ref AgentWorkerTaskDefinition
+  AgentWorkerLogGroupName:
+    Description: CloudWatch Logs group for agent worker stdout and stderr.
+    Value: !Ref AgentWorkerLogGroup
+  AgentWorkerImageUri:
+    Description: ECR image digest deployed for the agent worker.
+    Value: !Ref AgentWorkerImageUri
+  AgentWorkerVersion:
+    Description: Worker release identity emitted in health and session evidence.
+    Value: !Ref AgentWorkerVersion
+  AgentWorkerHubDeviceTokenSecretArn:
+    Description: Secrets Manager ARN supplying the agent worker Hub device token.
+    Value: !Ref AgentWorkerHubDeviceTokenSecretArn
   GoogleOAuthSecretArn:
     Description: Secrets Manager ARN containing Google OAuth client_id/client_secret JSON
     Value: !Ref GoogleOAuthSecret

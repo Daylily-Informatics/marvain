@@ -40,7 +40,9 @@ def _load_hub_api_app_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(mod)
     return mod
 
@@ -72,7 +74,12 @@ class TestAgentTokenAuth(unittest.TestCase):
         r = self.client.post(
             "/v1/agents/agent-1/tokens",
             headers={"Authorization": "Bearer test-token"},
-            json={"name": "test-token", "scopes": ["read_memories"]},
+            json={
+                "name": "test-token",
+                "target_agent_id": "agent-2",
+                "scopes": ["read_memories"],
+                "allowed_spaces": [],
+            },
         )
 
         self.assertEqual(r.status_code, 403)
@@ -88,7 +95,12 @@ class TestAgentTokenAuth(unittest.TestCase):
         r = self.client.post(
             "/v1/agents/agent-1/tokens",
             headers={"Authorization": "Bearer test-token"},
-            json={"name": "my-token", "scopes": ["read_memories", "read_events"]},
+            json={
+                "name": "my-token",
+                "target_agent_id": "agent-2",
+                "scopes": ["read_memories", "read_events"],
+                "allowed_spaces": [],
+            },
         )
 
         self.assertEqual(r.status_code, 200)
@@ -105,10 +117,10 @@ class TestAgentTokenAuth(unittest.TestCase):
             return_value=[
                 {
                     "token_id": "t1",
-                    "target_agent_id": None,
+                    "target_agent_id": "agent-2",
                     "name": "token-1",
                     "scopes": ["read_memories"],
-                    "allowed_spaces": None,
+                    "allowed_spaces": [],
                     "expires_at": None,
                     "revoked_at": None,
                     "last_used_at": None,
@@ -161,6 +173,7 @@ class TestAgentDelegation(unittest.TestCase):
     def setUp(self) -> None:
         self.mock_db = mock.Mock()
         self.mod._db = self.mock_db
+        self.mod.enqueue_semantic_record = mock.Mock()
 
     def test_list_scopes_no_auth_required(self) -> None:
         """Listing available scopes doesn't require auth."""
@@ -177,14 +190,14 @@ class TestAgentDelegation(unittest.TestCase):
             return_value=self.AuthenticatedAgent(
                 token_id="t1",
                 issuer_agent_id="agent-1",
-                target_agent_id=None,
+                target_agent_id="agent-2",
                 scopes=["read_events"],  # Missing read_memories
-                allowed_spaces=None,
+                allowed_spaces=[],
             )
         )
 
         r = self.client.get(
-            "/v1/delegate/memories",
+            "/v1/delegate/memories?space_id=s1",
             headers={"Authorization": "Bearer agent-token"},
         )
 
@@ -197,9 +210,9 @@ class TestAgentDelegation(unittest.TestCase):
             return_value=self.AuthenticatedAgent(
                 token_id="t1",
                 issuer_agent_id="agent-1",
-                target_agent_id=None,
+                target_agent_id="agent-2",
                 scopes=["read_memories"],
-                allowed_spaces=None,
+                allowed_spaces=["s1"],
             )
         )
         self.mock_db.query = mock.Mock(
@@ -216,7 +229,7 @@ class TestAgentDelegation(unittest.TestCase):
         )
 
         r = self.client.get(
-            "/v1/delegate/memories",
+            "/v1/delegate/memories?space_id=s1",
             headers={"Authorization": "Bearer agent-token"},
         )
 
@@ -231,7 +244,7 @@ class TestAgentDelegation(unittest.TestCase):
             return_value=self.AuthenticatedAgent(
                 token_id="t1",
                 issuer_agent_id="agent-1",
-                target_agent_id=None,
+                target_agent_id="agent-2",
                 scopes=["read_events"],
                 allowed_spaces=["space-allowed"],  # Restricted to this space
             )
@@ -251,9 +264,9 @@ class TestAgentDelegation(unittest.TestCase):
             return_value=self.AuthenticatedAgent(
                 token_id="t1",
                 issuer_agent_id="agent-1",
-                target_agent_id=None,
+                target_agent_id="agent-2",
                 scopes=["write_events"],
-                allowed_spaces=None,
+                allowed_spaces=["s1"],
             )
         )
         self.mock_db.execute = mock.Mock()
@@ -268,6 +281,28 @@ class TestAgentDelegation(unittest.TestCase):
         body = r.json()
         self.assertTrue(body["created"])
         self.assertIn("event_id", body)
+        self.mock_db.commit.assert_called_once_with(self.mock_db.begin.return_value)
+        self.mod.enqueue_semantic_record.assert_called_once()
+        self.assertEqual(self.mod.enqueue_semantic_record.call_args.kwargs["source_table"], "events")
+
+    def test_delegate_cannot_write_agent_owned_memory_directly(self) -> None:
+        self.mod.authenticate_agent_token = mock.Mock(
+            return_value=self.AuthenticatedAgent(
+                token_id="t1",
+                issuer_agent_id="agent-1",
+                target_agent_id="agent-2",
+                scopes=["write_events"],
+                allowed_spaces=["s1"],
+            )
+        )
+
+        response = self.client.post(
+            "/v1/delegate/memories",
+            headers={"Authorization": "Bearer agent-token"},
+            json={"space_id": "s1", "content": "attempted direct memory"},
+        )
+
+        self.assertEqual(response.status_code, 405)
 
 
 if __name__ == "__main__":

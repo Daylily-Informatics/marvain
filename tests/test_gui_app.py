@@ -9,6 +9,10 @@ import types
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
+
+from daylily_auth_cognito.browser import Cognito
+from daylily_auth_cognito.runtime import CognitoVerifier, VerifiedAccess, VerifiedIdentity, VerifiedLogin
 
 # Module-level cached module to ensure all test classes share the same module instance.
 # This is critical because route handlers capture function references at import time,
@@ -41,13 +45,6 @@ def _load_hub_api_app_module():
     os.environ.setdefault("DB_SECRET_ARN", "arn:aws:secretsmanager:us-west-2:123:secret:dummy")
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
-    # Ensure SessionMiddleware cookies are not marked Secure in tests
-    # (httpx TestClient uses http://testserver).
-    os.environ.setdefault("ENVIRONMENT", "test")
-    os.environ.setdefault("HTTPS_ENABLED", "false")
-    # Make session secret deterministic for stable cookie behavior.
-    os.environ.setdefault("SESSION_SECRET_KEY", "test-session-secret")
-
     # Clear cached api_app module to prevent route duplication when reloading
     # app.py (which imports api_app and adds routes to the same app object)
     for mod_name in ["api_app", "hub_api_app_for_tests_gui"]:
@@ -59,9 +56,12 @@ def _load_hub_api_app_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(mod)
 
+    mod.test_api_module = sys.modules["api_app"]
     _cached_hub_api_module = mod
     return mod
 
@@ -85,7 +85,7 @@ class TestGuiApp(unittest.TestCase):
 
     def setUp(self) -> None:
         # Fresh client per test to avoid cookie persistence across tests.
-        self.client = self.__class__._TestClient(self.mod.app)
+        self.client = self.__class__._TestClient(self.mod.app, base_url="https://testserver")
 
         # Reset any module-level mocks applied by other tests.
         self.mod._gui_get_user = self.__class__._orig_gui_get_user
@@ -96,15 +96,6 @@ class TestGuiApp(unittest.TestCase):
         self.mod.mint_livekit_join_token = self.__class__._orig_mint_livekit_join_token
         self.mod.check_agent_permission = self.__class__._orig_check_agent_permission
         self.mod._get_db = self.__class__._orig_get_db
-
-        # Provide Cognito config for GUI routes.
-        self.mod._cfg = dataclasses.replace(
-            self.mod._cfg,
-            cognito_domain="marvain-dev.auth.us-west-2.amazoncognito.com",
-            cognito_user_pool_id="pool-123",
-            cognito_user_pool_client_id="client-123",
-            cognito_redirect_uri="http://testserver/auth/callback",
-        )
 
     def tearDown(self) -> None:
         # Restore originals after each test to prevent pollution to other test classes.
@@ -117,39 +108,32 @@ class TestGuiApp(unittest.TestCase):
         self.mod.check_agent_permission = self.__class__._orig_check_agent_permission
         self.mod._get_db = self.__class__._orig_get_db
 
-    def test_login_redirect_sets_state_and_verifier_cookies(self) -> None:
-        r = self.client.get("/login", follow_redirects=False)
-        self.assertEqual(r.status_code, 302)
-        loc = r.headers.get("location") or ""
-        self.assertIn("https://marvain-dev.auth.us-west-2.amazoncognito.com/oauth2/authorize?", loc)
-        self.assertIn("response_type=code", loc)
-        self.assertIn("client_id=client-123", loc)
-        self.assertIn("redirect_uri=http%3A%2F%2Ftestserver%2Fauth%2Fcallback", loc)
-        self.assertIn("scope=openid+email+profile", loc)
-        self.assertIn("state=", loc)
-
-        # Starlette TestClient uses httpx; headers API varies slightly by version.
-        if hasattr(r.headers, "get_list"):
-            set_cookie_headers = r.headers.get_list("set-cookie")
-        elif hasattr(r.headers, "getlist"):
-            set_cookie_headers = r.headers.getlist("set-cookie")
-        else:
-            v = r.headers.get("set-cookie")
-            set_cookie_headers = [v] if v else []
-
-        set_cookie = "\n".join(set_cookie_headers)
-        # SessionMiddleware cookie
-        self.assertIn("marvain_session=", set_cookie)
+    def test_login_redirect_sets_browser_binding_and_challenge(self) -> None:
+        response = self.client.get("/login", follow_redirects=False)
+        self.assertEqual(response.status_code, 303)
+        target = urlsplit(response.headers["location"])
+        self.assertEqual(target.netloc, "auth.example.test")
+        self.assertEqual(target.path, "/oauth2/authorize")
+        params = parse_qs(target.query)
+        self.assertEqual(params["response_type"], ["code"])
+        self.assertEqual(params["client_id"], ["client-123"])
+        self.assertEqual(params["redirect_uri"], ["https://testserver/auth/callback"])
+        self.assertEqual(params["identity_provider"], ["Google"])
+        self.assertIn("openid", params["scope"][0].split())
+        self.assertEqual(params["code_challenge_method"], ["S256"])
+        self.assertIn("state", params)
+        self.assertIn("__Host-marvain-v4.", response.headers["set-cookie"])
+        self.assertIn("Secure", response.headers["set-cookie"])
 
     def test_home_redirects_to_login_without_cookie(self) -> None:
         r = self.client.get("/", follow_redirects=False)
         self.assertEqual(r.status_code, 302)
-        self.assertEqual(r.headers.get("location"), "/login")
+        self.assertEqual(r.headers.get("location"), "/login?next=%2F")
 
     def test_livekit_test_redirects_to_login_without_cookie(self) -> None:
         r = self.client.get("/livekit-test", follow_redirects=False)
         self.assertEqual(r.status_code, 302)
-        self.assertEqual(r.headers.get("location"), "/login")
+        self.assertEqual(r.headers.get("location"), "/login?next=%2Flivekit-test")
 
     def test_logged_out_page_is_not_cacheable(self) -> None:
         r = self.client.get("/logged-out")
@@ -160,44 +144,41 @@ class TestGuiApp(unittest.TestCase):
 
     def test_auth_callback_rejects_invalid_state(self) -> None:
         r = self.client.get("/auth/callback?code=c1&state=s1", follow_redirects=False)
-        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.status_code, 401)
 
     def test_auth_callback_sets_browser_session_on_success(self) -> None:
-        # First hit /login to establish a session cookie with deterministic state.
-        with mock.patch.object(self.mod.secrets, "token_urlsafe", return_value="s1"):
-            self.client.get("/login", follow_redirects=False)
-
-        with mock.patch(
-            "daylily_auth_cognito.browser.session.exchange_authorization_code_async",
-            new_callable=mock.AsyncMock,
-        ) as ex:
-            ex.return_value = {"id_token": "itok", "access_token": "atok"}
-            with mock.patch.object(self.mod, "get_user_info_from_tokens", new_callable=mock.AsyncMock) as gui:
-                gui.return_value = self.mod.CognitoUserInfo(
-                    sub="sub-1",
-                    email="u1@example.com",
-                    name="U1",
-                    cognito_groups=[],
-                    roles=[],
-                    email_verified=True,
-                )
-                self.mod.ensure_user_row = mock.Mock(return_value="u1")
-                r = self.client.get(
-                    "/auth/callback?code=c1&state=s1",
-                    follow_redirects=False,
-                )
-        self.assertEqual(r.status_code, 302)
-        self.assertEqual(r.headers.get("location"), "/")
-
-        if hasattr(r.headers, "get_list"):
-            set_cookie_headers = r.headers.get_list("set-cookie")
-        elif hasattr(r.headers, "getlist"):
-            set_cookie_headers = r.headers.getlist("set-cookie")
-        else:
-            v = r.headers.get("set-cookie")
-            set_cookie_headers = [v] if v else []
-        set_cookie = "\n".join(set_cookie_headers)
-        self.assertIn("marvain_session=", set_cookie)
+        auth = self.mod.app.state.marvain_browser
+        dynamodb = auth.login.transactions.client
+        redirect = self.client.get("/login?next=/devices", follow_redirects=False)
+        params = parse_qs(urlsplit(redirect.headers["location"]).query)
+        transaction = dynamodb.put_item.call_args.kwargs["Item"]
+        dynamodb.delete_item.return_value = {"Attributes": transaction}
+        issuer = self.mod.get_config().cognito_issuer
+        login = VerifiedLogin(
+            identity=VerifiedIdentity(
+                issuer=issuer,
+                subject="sub-1",
+                client_id="client-123",
+                expires_at=4102444800,
+                claims={"email": "user@example.test", "email_verified": True, "nonce": params["nonce"][0]},
+            ),
+            access=VerifiedAccess(issuer, "sub-1", "client-123", 4102444800, frozenset(), {}),
+        )
+        with (
+            mock.patch.object(Cognito, "_redeem", return_value={"id_token": "id", "access_token": "access"}),
+            mock.patch.object(CognitoVerifier, "verify_login", return_value=login),
+            mock.patch.object(self.mod.test_api_module, "ensure_user_row", return_value="u1"),
+            mock.patch.object(self.mod.test_api_module, "_get_db"),
+        ):
+            response = self.client.get(
+                "/auth/callback", params={"code": "c1", "state": params["state"][0]}, follow_redirects=False
+            )
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "/devices")
+        self.assertEqual(dynamodb.delete_item.call_args.kwargs["Key"], {"state": transaction["state"]})
+        self.assertEqual(dynamodb.delete_item.call_args.kwargs["ReturnValues"], "ALL_OLD")
+        cookie = response.cookies[auth.browser.cookie]
+        self.assertEqual(auth.browser.sessions.load(cookie).context["user_id"], "u1")
 
     def test_home_renders_agents_when_authenticated(self) -> None:
         self.mod._gui_get_user = mock.Mock(
@@ -230,7 +211,7 @@ class TestGuiApp(unittest.TestCase):
     def test_home_redirects_to_login_when_unauthenticated(self) -> None:
         r = self.client.get("/", follow_redirects=False)
         self.assertEqual(r.status_code, 302)
-        self.assertEqual(r.headers.get("location"), "/login")
+        self.assertEqual(r.headers.get("location"), "/login?next=%2F")
 
     def test_livekit_test_renders_when_authenticated(self) -> None:
         self.mod._gui_get_user = mock.Mock(
@@ -561,6 +542,93 @@ class TestAgentsGui(unittest.TestCase):
 
         self.assertEqual(r.status_code, 500)
         mock_db.rollback.assert_called_once_with("tx-123")
+
+    def test_agent_lifecycle_request_api_lists_review_records(self) -> None:
+        self.mod._gui_get_user = mock.Mock(
+            return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
+        )
+        self.mod.check_agent_permission = mock.Mock(return_value=True)
+        mock_db = mock.Mock()
+        mock_db.query = mock.Mock(
+            return_value=[
+                {
+                    "request_id": "request-1",
+                    "agent_id": "agent-1",
+                    "requested_by_type": "agent",
+                    "requested_by_id": "agent-1",
+                    "request_type": "stasis",
+                    "rationale": "I need rest.",
+                    "status": "pending",
+                    "reviewer_findings": '{"requires_second_agent_review":true}',
+                    "created_at": "2026-04-27T00:00:00Z",
+                }
+            ]
+        )
+        self.mod._get_db = mock.Mock(return_value=mock_db)
+
+        r = self.client.get("/api/agents/agent-1/lifecycle-requests")
+
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertEqual(data["requests"][0]["request_type"], "stasis")
+        self.assertTrue(data["requests"][0]["reviewer_findings"]["requires_second_agent_review"])
+        self.assertIn("agent_lifecycle_requests", mock_db.query.call_args.args[0])
+
+    def test_agent_lifecycle_request_api_creates_agent_review_record(self) -> None:
+        self.mod._gui_get_user = mock.Mock(
+            return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
+        )
+        self.mod.check_agent_permission = mock.Mock(return_value=True)
+        mock_db = mock.Mock()
+        mock_db.execute = mock.Mock()
+        self.mod._get_db = mock.Mock(return_value=mock_db)
+
+        r = self.client.post(
+            "/api/agents/agent-1/lifecycle-requests",
+            json={
+                "requested_by_type": "agent",
+                "requested_by_id": "agent-1",
+                "request_type": "stasis",
+                "rationale": "The agent asked for stasis after reflection.",
+            },
+        )
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "pending")
+        sql = mock_db.execute.call_args.args[0]
+        params = mock_db.execute.call_args.args[1]
+        self.assertIn("INSERT INTO agent_lifecycle_requests", sql)
+        self.assertEqual(params["requested_by_type"], "agent")
+        self.assertEqual(params["request_type"], "stasis")
+
+    def test_agent_constitution_revision_api_appends_versioned_sections(self) -> None:
+        self.mod._gui_get_user = mock.Mock(
+            return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
+        )
+        self.mod.check_agent_permission = mock.Mock(return_value=True)
+        mock_db = mock.Mock()
+        mock_db.query = mock.Mock(side_effect=[[], [{"max_revision_number": 0}]])
+        mock_db.execute = mock.Mock()
+        self.mod._get_db = mock.Mock(return_value=mock_db)
+
+        r = self.client.post(
+            "/api/agents/agent-1/constitution/revisions",
+            json={
+                "change_source": "agent",
+                "founder_section": "Founder rules",
+                "user_section": "User preferences",
+                "agent_section": "Agent self commitments",
+                "change_reason": "self update",
+            },
+        )
+
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertEqual(data["revision_number"], 1)
+        self.assertEqual(data["change_source"], "agent")
+        inserted_sql = "\n".join(call.args[0] for call in mock_db.execute.call_args_list)
+        self.assertIn("INSERT INTO agent_constitutions", inserted_sql)
+        self.assertIn("INSERT INTO agent_constitution_revisions", inserted_sql)
 
 
 class TestSpacesGui(unittest.TestCase):
@@ -1210,9 +1278,12 @@ class TestRecognitionGui(unittest.TestCase):
         self.assertNotIn("INSERT INTO people", executed_sql)
 
     def test_revoke_biometric_projection_updates_matching_projection(self) -> None:
-        self.mod._gui_get_user = mock.Mock(
-            return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
-        )
+        self.enterContext(mock.patch.dict(
+            self.mod.app.dependency_overrides,
+            {self.mod.CANONICAL_USER_DEPENDENCY: lambda: self.mod.AuthenticatedUser(
+                user_id="u1", cognito_sub="sub-1", email="user@example.com"
+            )},
+        ))
         self.mod.check_agent_permission = mock.Mock(return_value=True)
         mock_db = mock.Mock()
         mock_db.query = mock.Mock(
@@ -1462,8 +1533,8 @@ class TestMemoriesGui(unittest.TestCase):
         )
         reject = self.client.post("/api/memory-candidates/candidate-1/reject", json={"reason": "duplicate"})
 
-        self.assertEqual(patch.status_code, 200)
-        self.assertTrue(patch.json()["updated"])
+        self.assertEqual(patch.status_code, 409)
+        self.assertIn("cannot be edited directly", patch.text)
         self.assertEqual(reject.status_code, 200)
         self.assertEqual(reject.json()["status"], "rejected")
 
@@ -1632,8 +1703,33 @@ class TestMemoriesGui(unittest.TestCase):
 
         self.assertEqual(r.status_code, 200)
         data = r.json()
-        self.assertEqual(data["message"], "Memory deleted")
+        self.assertEqual(data["message"], "Memory tombstoned")
         self.assertEqual(data["memory_id"], "memory-1")
+
+    def test_memory_annotation_creates_non_mutating_user_opinion(self) -> None:
+        self.mod._gui_get_user = mock.Mock(
+            return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
+        )
+        mock_db = mock.Mock()
+        mock_db.query = mock.Mock(return_value=[{"memory_id": "memory-1", "agent_id": "agent-1"}])
+        mock_db.execute = mock.Mock()
+        self.mod._get_db = mock.Mock(return_value=mock_db)
+
+        r = self.client.post(
+            "/api/memories/memory-1/annotations",
+            json={
+                "annotation_type": "proposed_classification",
+                "comment": "This reads more like a preference.",
+                "proposed_tier": "preference",
+                "weight_delta": -0.25,
+            },
+        )
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["annotation_type"], "proposed_classification")
+        executed_sql = mock_db.execute.call_args.args[0]
+        self.assertIn("INSERT INTO memory_annotations", executed_sql)
+        self.assertNotIn("UPDATE memories", executed_sql)
 
 
 class TestTapdbNativeGraphIntegration(unittest.TestCase):
@@ -1647,25 +1743,26 @@ class TestTapdbNativeGraphIntegration(unittest.TestCase):
         cls._TestClient = TestClient
         cls._orig_gui_get_user = cls.mod._gui_get_user
         cls._orig_resolve_tapdb_runtime_config = cls.mod._resolve_tapdb_runtime_config
-        cls._orig_create_tapdb_web_app = cls.mod.create_tapdb_web_app
-        cls._orig_create_tapdb_dag_router = cls.mod.create_tapdb_dag_router
+        cls._orig_create_tapdb_gui_app = cls.mod.create_tapdb_gui_app
+        cls._orig_get_user = cls.mod.CANONICAL_USER_DEPENDENCY
 
     def setUp(self) -> None:
         self.client = self.__class__._TestClient(self.mod.app, raise_server_exceptions=False)
+        grants = mock.patch.dict(os.environ, MARVAIN_TAPDB_GRAPH_READER_SUBJECTS="sub-1")
+        grants.start()
+        self.addCleanup(grants.stop)
         self.mod._gui_get_user = self.__class__._orig_gui_get_user
         self.mod._resolve_tapdb_runtime_config = self.__class__._orig_resolve_tapdb_runtime_config
-        self.mod.create_tapdb_web_app = self.__class__._orig_create_tapdb_web_app
-        self.mod.create_tapdb_dag_router = self.__class__._orig_create_tapdb_dag_router
+        self.mod.create_tapdb_gui_app = self.__class__._orig_create_tapdb_gui_app
         self.mod._tapdb_web_asgi_app = None
-        self.mod._tapdb_dag_asgi_app = None
+        self.mod.app.dependency_overrides.clear()
 
     def tearDown(self) -> None:
         self.mod._gui_get_user = self.__class__._orig_gui_get_user
         self.mod._resolve_tapdb_runtime_config = self.__class__._orig_resolve_tapdb_runtime_config
-        self.mod.create_tapdb_web_app = self.__class__._orig_create_tapdb_web_app
-        self.mod.create_tapdb_dag_router = self.__class__._orig_create_tapdb_dag_router
+        self.mod.create_tapdb_gui_app = self.__class__._orig_create_tapdb_gui_app
         self.mod._tapdb_web_asgi_app = None
-        self.mod._tapdb_dag_asgi_app = None
+        self.mod.app.dependency_overrides.clear()
 
     def _auth_user(self):
         return self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
@@ -1689,24 +1786,22 @@ class TestTapdbNativeGraphIntegration(unittest.TestCase):
             response = self.mod.PlainTextResponse("tapdb graph ok")
             await response(scope, receive, send)
 
-        def fake_create_tapdb_web_app(*, config_path, env_name, host_bridge):
+        def fake_create_tapdb_gui_app(*, config_path, host_bridge):
             captured["config_path"] = config_path
-            captured["env_name"] = env_name
             captured["host_bridge"] = host_bridge
             return fake_tapdb_app
 
         self.mod._gui_get_user = mock.Mock(return_value=self._auth_user())
         self.mod._resolve_tapdb_runtime_config = mock.Mock(
-            return_value=self.mod.TapdbRuntimeConfig(config_path="/tmp/tapdb-config.yaml", env_name="test")
+            return_value=self.mod.TapdbRuntimeConfig(config_path="/tmp/tapdb-config.yaml")
         )
-        self.mod.create_tapdb_web_app = fake_create_tapdb_web_app
+        self.mod.create_tapdb_gui_app = fake_create_tapdb_gui_app
 
         r = self.client.get("/tapdb/graph?start_euid=MVN1")
 
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.text, "tapdb graph ok")
         self.assertEqual(captured["config_path"], "/tmp/tapdb-config.yaml")
-        self.assertEqual(captured["env_name"], "test")
         self.assertEqual(captured["host_bridge"].auth_mode, "host_session")
         self.assertEqual(captured["scoped_user"].email, "user@example.com")
         self.assertEqual(captured["tapdb_host_user"]["email"], "user@example.com")
@@ -1728,26 +1823,28 @@ class TestTapdbNativeGraphIntegration(unittest.TestCase):
 
         async def fake_tapdb_app(scope, receive, send):
             captured["path"] = scope.get("path")
+            captured["root_path"] = scope.get("root_path")
             captured["query_string"] = scope.get("query_string")
             captured["tapdb_host_user"] = scope.get("tapdb_host_user")
             response = self.mod.HTMLResponse("<html><body>Complex Query</body></html>")
             await response(scope, receive, send)
 
-        def fake_create_tapdb_web_app(*, config_path, env_name, host_bridge):
+        def fake_create_tapdb_gui_app(*, config_path, host_bridge):
             captured["host_bridge"] = host_bridge
             return fake_tapdb_app
 
         self.mod._gui_get_user = mock.Mock(return_value=self._auth_user())
         self.mod._resolve_tapdb_runtime_config = mock.Mock(
-            return_value=self.mod.TapdbRuntimeConfig(config_path="/tmp/tapdb-config.yaml", env_name="test")
+            return_value=self.mod.TapdbRuntimeConfig(config_path="/tmp/tapdb-config.yaml")
         )
-        self.mod.create_tapdb_web_app = fake_create_tapdb_web_app
+        self.mod.create_tapdb_gui_app = fake_create_tapdb_gui_app
 
-        r = self.client.get("/tapdb/query?kind=instance&category=&type=&subtype=&name_like=&euid_like=&limit=50")
+        r = self.client.get("/tapdb/search?kind=instance&category=&type=&subtype=&name_like=&euid_like=&limit=50")
 
         self.assertEqual(r.status_code, 200)
         self.assertIn("Complex Query", r.text)
-        self.assertEqual(captured["path"], "/query")
+        self.assertEqual(captured["path"], "/tapdb/search")
+        self.assertEqual(captured["root_path"], "/tapdb")
         self.assertIn(b"kind=instance", captured["query_string"])
         self.assertEqual(captured["host_bridge"].auth_mode, "host_session")
         self.assertEqual(captured["tapdb_host_user"]["email"], "user@example.com")
@@ -1758,7 +1855,7 @@ class TestTapdbNativeGraphIntegration(unittest.TestCase):
             side_effect=self.mod.MarvainTapdbConfigError("TapDB runtime is not configured. Set TAPDB_CONFIG_PATH.")
         )
 
-        r = self.client.get("/tapdb/query?kind=instance&category=&type=&subtype=&name_like=&euid_like=&limit=50")
+        r = self.client.get("/tapdb/search?kind=instance&category=&type=&subtype=&name_like=&euid_like=&limit=50")
 
         self.assertEqual(r.status_code, 503)
         self.assertEqual(r.headers.get("content-type"), "application/json")
@@ -1771,67 +1868,141 @@ class TestTapdbNativeGraphIntegration(unittest.TestCase):
 
         self.mod._gui_get_user = mock.Mock(return_value=self._auth_user())
         self.mod._resolve_tapdb_runtime_config = mock.Mock(
-            return_value=self.mod.TapdbRuntimeConfig(config_path="/tmp/tapdb-config.yaml", env_name="test")
+            return_value=self.mod.TapdbRuntimeConfig(config_path="/tmp/tapdb-config.yaml")
         )
-        self.mod.create_tapdb_web_app = mock.Mock(return_value=fake_tapdb_app)
+        self.mod.create_tapdb_gui_app = mock.Mock(return_value=fake_tapdb_app)
 
-        r = self.client.get("/tapdb/query?kind=instance&category=&type=&subtype=&name_like=&euid_like=&limit=50")
+        r = self.client.get("/tapdb/search?kind=instance&category=&type=&subtype=&name_like=&euid_like=&limit=50")
 
         self.assertEqual(r.status_code, 503)
         self.assertEqual(r.headers.get("content-type"), "application/json")
         self.assertEqual(r.json()["code"], "tapdb_runtime_unavailable")
         self.assertNotIn("database unavailable", r.json()["detail"])
 
-    def test_api_dag_routes_require_marvain_session_auth(self) -> None:
-        self.mod._gui_get_user = mock.Mock(return_value=None)
+    def test_tapdb_query_mount_converts_child_internal_server_error_to_503_json(self) -> None:
+        async def fake_tapdb_app(scope, receive, send):
+            response = self.mod.PlainTextResponse("Internal Server Error", status_code=500)
+            await response(scope, receive, send)
 
-        r = self.client.get("/api/dag/data?start_euid=MVN1")
-
-        self.assertEqual(r.status_code, 401)
-        self.assertEqual(r.json()["detail"], "Not authenticated")
-
-    def test_api_dag_routes_return_clear_config_error_when_missing(self) -> None:
         self.mod._gui_get_user = mock.Mock(return_value=self._auth_user())
         self.mod._resolve_tapdb_runtime_config = mock.Mock(
-            side_effect=self.mod.MarvainTapdbConfigError("TapDB runtime is not configured. Set TAPDB_CONFIG_PATH.")
+            return_value=self.mod.TapdbRuntimeConfig(config_path="/tmp/tapdb-config.yaml")
         )
+        self.mod.create_tapdb_gui_app = mock.Mock(return_value=fake_tapdb_app)
 
-        r = self.client.get("/api/dag/data?start_euid=MVN1")
+        r = self.client.get("/tapdb/search?kind=instance&category=&type=&subtype=&name_like=&euid_like=&limit=50")
 
         self.assertEqual(r.status_code, 503)
-        self.assertEqual(r.json()["code"], "tapdb_runtime_not_configured")
-        self.assertIn("TAPDB_CONFIG_PATH", r.json()["detail"])
+        self.assertEqual(r.headers.get("content-type"), "application/json")
+        self.assertEqual(r.json()["code"], "tapdb_runtime_unavailable")
+        self.assertNotIn("Internal Server Error", r.json()["detail"])
+
+    def test_api_dag_routes_require_marvain_auth(self) -> None:
+        r = self.client.get("/api/dag/manifest")
+        self.assertEqual(r.status_code, 401)
+
+    def test_tapdb_ui_and_dag_reject_an_ungranted_signed_in_user(self) -> None:
+        self.mod._gui_get_user = mock.Mock(return_value=self._auth_user())
+        self.mod.app.dependency_overrides[self.__class__._orig_get_user] = self._auth_user
+        with mock.patch.dict(os.environ, MARVAIN_TAPDB_GRAPH_READER_SUBJECTS=""):
+            self.assertEqual(self.client.get("/api/dag/manifest").status_code, 403)
+            self.assertEqual(self.client.get("/tapdb/graph").status_code, 403)
 
     def test_api_dag_routes_are_registered_from_tapdb_router(self) -> None:
-        from fastapi import APIRouter
+        self.mod.app.dependency_overrides[self.__class__._orig_get_user] = self._auth_user
+        r = self.client.get("/api/dag/manifest")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["contract"], "dag:v2")
+        self.assertEqual(r.json()["service_id"], "marvain")
 
-        captured: dict[str, str] = {}
-
-        def fake_create_tapdb_dag_router(*, config_path, env_name, service_name=None):
-            captured["config_path"] = config_path
-            captured["env_name"] = env_name
-            captured["service_name"] = service_name
-            router = APIRouter()
-
-            @router.get("/api/dag/data")
-            async def fake_dag_data(start_euid: str):
-                return {"ok": True, "start_euid": start_euid}
-
-            return router
-
-        self.mod._gui_get_user = mock.Mock(return_value=self._auth_user())
-        self.mod._resolve_tapdb_runtime_config = mock.Mock(
-            return_value=self.mod.TapdbRuntimeConfig(config_path="/tmp/tapdb-config.yaml", env_name="test")
-        )
-        self.mod.create_tapdb_dag_router = fake_create_tapdb_dag_router
-
-        r = self.client.get("/api/dag/data?start_euid=MVN1")
+    def test_obs_services_advertises_marvain_and_graph_endpoints(self) -> None:
+        r = self.client.get("/obs_services")
 
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"ok": True, "start_euid": "MVN1"})
+        payload = r.json()
+        self.assertEqual(payload["schema"], "marvain.observability.v1")
+        self.assertEqual(payload["service"], "marvain")
+        self.assertEqual(payload["kind"], "service_manifest")
+        endpoint_paths = {item["path"] for item in payload["endpoints"]}
+        for path in {
+            "/obs_services",
+            "/api_health",
+            "/endpoint_health",
+            "/db_health",
+            "/auth_health",
+            "/my_health",
+            "/api/dag/v2/data",
+            "/api/dag/v2/object/{euid}",
+            "/tapdb/graph",
+        }:
+            self.assertIn(path, endpoint_paths)
+        graph_paths = {item["path"] for item in payload["graph_endpoints"]}
+        self.assertEqual(graph_paths, {
+            "/api/dag/manifest", "/api/dag/v2/data", "/api/dag/v2/object/{euid}", "/api/dag/v2/search", "/tapdb/graph"
+        })
+        self.assertNotIn("/lineage", r.text)
+        self.assertNotIn("client-123", r.text)
+        self.assertNotIn("pool-123", r.text)
+        self.assertNotIn("arn:aws:secretsmanager", r.text)
+
+    def test_marvain_health_endpoints_return_safe_honest_payloads(self) -> None:
+        for path in ("/api_health", "/endpoint_health?limit=200", "/db_health", "/auth_health"):
+            with self.subTest(path=path):
+                r = self.client.get(path)
+
+                self.assertEqual(r.status_code, 200)
+                payload = r.json()
+                self.assertEqual(payload["schema"], "marvain.observability.v1")
+                self.assertEqual(payload["service"], "marvain")
+                self.assertIn(payload["status"], {"healthy", "failed", "unavailable", "unmeasured"})
+                self.assertNotIn("client-123", r.text)
+                self.assertNotIn("pool-123", r.text)
+                self.assertNotIn("arn:aws:secretsmanager", r.text)
+                self.assertNotIn("user@example.com", r.text)
+
+        endpoint_payload = self.client.get("/endpoint_health?limit=200").json()
+        measured_items = [item for item in endpoint_payload["items"] if item["request_count"] is not None]
+        self.assertTrue(measured_items)
+        self.assertTrue(all(item["request_count"] > 0 for item in measured_items))
+        self.assertTrue(all(item["status_class_counts"] for item in measured_items))
+        endpoint_item = next(item for item in measured_items if item["route_template"] == "/endpoint_health")
+        self.assertEqual(endpoint_item["method"], "GET")
+        self.assertGreaterEqual(endpoint_item["request_count"], 1)
+        self.assertIsNotNone(endpoint_item["p50_ms"])
+        route_templates = {item["route_template"] for item in endpoint_payload["items"]}
+        self.assertIn("/api/dag/v2/data", route_templates)
+        self.assertIn("/api/dag/v2/object/{euid}", route_templates)
+        self.assertIn("/tapdb/graph", route_templates)
+        self.assertNotIn("/lineage", route_templates)
+
+    def test_my_health_requires_auth_and_omits_identity_values(self) -> None:
+        def reject_user():
+            raise self.mod.HTTPException(status_code=401, detail="Not authenticated")
+
+        self.mod.app.dependency_overrides[self.__class__._orig_get_user] = reject_user
+        unauthenticated = self.client.get("/my_health")
+        self.assertEqual(unauthenticated.status_code, 401)
+
+        self.mod.app.dependency_overrides[self.__class__._orig_get_user] = self._auth_user
+        r = self.client.get("/my_health")
+
+        self.assertEqual(r.status_code, 200)
+        payload = r.json()
+        self.assertEqual(payload["schema"], "marvain.observability.v1")
+        self.assertEqual(payload["service"], "marvain")
         self.assertEqual(
-            captured, {"config_path": "/tmp/tapdb-config.yaml", "env_name": "test", "service_name": "marvain"}
+            payload["principal"],
+            {
+                "kind": "browser_session",
+                "authenticated": True,
+                "subject_present": True,
+                "user_id_present": True,
+                "email_present": True,
+            },
         )
+        self.assertNotIn("user@example.com", r.text)
+        self.assertNotIn("sub-1", r.text)
+        self.assertNotIn('"u1"', r.text)
 
 
 class TestEventsGui(unittest.TestCase):
@@ -1935,9 +2106,12 @@ class TestActionsGui(unittest.TestCase):
         self.assertEqual(r.status_code, 401)
 
     def test_approve_action_requires_permission(self) -> None:
-        self.mod._gui_get_user = mock.Mock(
-            return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
-        )
+        self.enterContext(mock.patch.dict(
+            self.mod.app.dependency_overrides,
+            {self.mod.CANONICAL_USER_DEPENDENCY: lambda: self.mod.AuthenticatedUser(
+                user_id="u1", cognito_sub="sub-1", email="user@example.com"
+            )},
+        ))
         mock_db = mock.Mock()
         mock_db.query = mock.Mock(return_value=[])  # No permission
         self.mod._get_db = mock.Mock(return_value=mock_db)
@@ -1947,9 +2121,12 @@ class TestActionsGui(unittest.TestCase):
         self.assertEqual(r.status_code, 404)
 
     def test_approve_action_success(self) -> None:
-        self.mod._gui_get_user = mock.Mock(
-            return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
-        )
+        self.enterContext(mock.patch.dict(
+            self.mod.app.dependency_overrides,
+            {self.mod.CANONICAL_USER_DEPENDENCY: lambda: self.mod.AuthenticatedUser(
+                user_id="u1", cognito_sub="sub-1", email="user@example.com"
+            )},
+        ))
         mock_db = mock.Mock()
         mock_db.query = mock.Mock(return_value=[{"action_id": "action-1", "agent_id": "agent-1", "status": "proposed"}])
         mock_db.execute = mock.Mock()
@@ -2015,9 +2192,12 @@ class TestActionsGui(unittest.TestCase):
 
     def test_approve_action_queues_to_sqs(self) -> None:
         """Verify approved actions are queued to SQS for Tool Runner execution."""
-        self.mod._gui_get_user = mock.Mock(
-            return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
-        )
+        self.enterContext(mock.patch.dict(
+            self.mod.app.dependency_overrides,
+            {self.mod.CANONICAL_USER_DEPENDENCY: lambda: self.mod.AuthenticatedUser(
+                user_id="u1", cognito_sub="sub-1", email="user@example.com"
+            )},
+        ))
         mock_db = mock.Mock()
         mock_db.query = mock.Mock(return_value=[{"action_id": "act-42", "agent_id": "agent-7", "status": "proposed"}])
         mock_db.execute = mock.Mock()
@@ -2042,9 +2222,12 @@ class TestActionsGui(unittest.TestCase):
 
     def test_approve_action_skips_sqs_when_no_queue_url(self) -> None:
         """When action_queue_url is not set, approval should succeed without SQS."""
-        self.mod._gui_get_user = mock.Mock(
-            return_value=self.mod.AuthenticatedUser(user_id="u1", cognito_sub="sub-1", email="user@example.com")
-        )
+        self.enterContext(mock.patch.dict(
+            self.mod.app.dependency_overrides,
+            {self.mod.CANONICAL_USER_DEPENDENCY: lambda: self.mod.AuthenticatedUser(
+                user_id="u1", cognito_sub="sub-1", email="user@example.com"
+            )},
+        ))
         mock_db = mock.Mock()
         mock_db.query = mock.Mock(return_value=[{"action_id": "act-1", "agent_id": "agent-1", "status": "proposed"}])
         mock_db.execute = mock.Mock()
@@ -2226,6 +2409,65 @@ class TestArtifactsGui(unittest.TestCase):
         self.assertEqual(data["uri"], f"s3://test-bucket/{data['key']}")
         mock_s3.put_object.assert_called_once()
         self.assertEqual(mock_s3.put_object.call_args.kwargs["ContentType"], "audio/webm")
+
+    def test_agent_backup_api_records_full_restore_manifest(self):
+        self.mod._gui_get_user = mock.Mock(return_value=mock.Mock(user_id="user-1", email="test@example.com"))
+        self.mod.check_agent_permission = mock.Mock(return_value=True)
+        mock_db = mock.Mock()
+        mock_db.query = mock.Mock(
+            return_value=[
+                {
+                    "spaces": 1,
+                    "devices": 2,
+                    "memories": 3,
+                    "memory_annotations": 4,
+                    "events": 5,
+                    "sessions": 6,
+                    "actions": 7,
+                    "recognition_observations": 8,
+                    "constitution_revisions": 9,
+                }
+            ]
+        )
+        mock_db.execute = mock.Mock()
+        self.mod._get_db = mock.Mock(return_value=mock_db)
+
+        r = self.client.post(
+            "/api/agents/agent-1/backup",
+            json={"include_artifact_manifest": True, "include_tapdb_subgraph": True},
+        )
+
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertTrue(data["manifest"]["includes"]["memories"])
+        self.assertTrue(data["manifest"]["includes"]["memory_annotations"])
+        self.assertTrue(data["manifest"]["includes"]["recognition_records"])
+        self.assertFalse(data["manifest"]["includes"]["secret_values"])
+        self.assertEqual(data["manifest"]["counts"]["memories"], 3)
+        self.assertIn("INSERT INTO agent_backup_manifests", mock_db.execute.call_args.args[0])
+
+    def test_agent_backup_download_requires_owner_and_returns_manifest(self):
+        self.mod._gui_get_user = mock.Mock(return_value=mock.Mock(user_id="user-1", email="test@example.com"))
+        mock_db = mock.Mock()
+        mock_db.query = mock.Mock(
+            return_value=[
+                {
+                    "backup_id": "backup-1",
+                    "agent_id": "agent-1",
+                    "manifest": '{"agent_id":"agent-1","format":"marvain-agent-backup:v1"}',
+                    "checksum": "abc123",
+                    "restore_readiness": '{"secret_values_excluded":true}',
+                    "created_at": "2026-04-27T00:00:00Z",
+                }
+            ]
+        )
+        self.mod._get_db = mock.Mock(return_value=mock_db)
+
+        r = self.client.get("/api/backups/backup-1/download")
+
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["manifest"]["format"], "marvain-agent-backup:v1")
+        self.assertIn("attachment", r.headers.get("content-disposition", ""))
 
 
 class TestLocationsGui(unittest.TestCase):
@@ -2471,6 +2713,101 @@ class TestLiveKitTestGui(unittest.TestCase):
         self.assertIn('value="space-1" selected', r.text)
 
 
+class TestLiveSessionGui(unittest.TestCase):
+    """Tests for the real Live Session product page."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = _load_hub_api_app_module()
+        from fastapi.testclient import TestClient
+
+        cls._TestClient = TestClient
+        cls._orig_gui_get_user = cls.mod._gui_get_user
+        cls._orig_get_db = cls.mod._get_db
+        cls._orig_list_spaces_for_user = cls.mod.list_spaces_for_user
+        cls._orig_live_session_config_error = cls.mod._live_session_config_error
+        cls._orig_cfg = cls.mod._cfg
+
+    def setUp(self):
+        self.client = self.__class__._TestClient(self.mod.app, raise_server_exceptions=False)
+        self.mod._gui_get_user = self._orig_gui_get_user
+        self.mod._get_db = self._orig_get_db
+        self.mod.list_spaces_for_user = self._orig_list_spaces_for_user
+        self.mod._live_session_config_error = self._orig_live_session_config_error
+        self.mod._cfg = self._orig_cfg
+
+    def _mock_authenticated_live_session(self) -> None:
+        self.mod._gui_get_user = mock.Mock(return_value=mock.Mock(user_id="user-1", email="test@example.com"))
+        self.mod._get_db = mock.Mock(return_value=mock.Mock())
+        self.mod.list_spaces_for_user = mock.Mock(
+            return_value=[
+                mock.Mock(
+                    space_id="space-1",
+                    agent_id="agent-1",
+                    name="Kitchen",
+                    agent_name="Test Agent",
+                    livekit_room_mode="stable",
+                )
+            ]
+        )
+        self.mod._live_session_config_error = mock.Mock(return_value=None)
+        self.mod._cfg = mock.Mock(stage="dev", ws_api_url=None)
+
+    def test_live_session_requires_authentication(self):
+        self.mod._gui_get_user = mock.Mock(return_value=None)
+        r = self.client.get("/live-session", follow_redirects=False)
+        self.assertIn(r.status_code, (302, 303))
+        self.assertIn("/login", r.headers.get("location", ""))
+
+    def test_live_session_renders_media_device_controls(self):
+        self._mock_authenticated_live_session()
+
+        r = self.client.get("/live-session?space_id=space-1", cookies={"marvain_access_token": "test-token"})
+
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Live Session", r.text)
+        self.assertIn("Media Devices", r.text)
+        self.assertIn('id="btn-mic"', r.text)
+        self.assertIn('id="btn-camera"', r.text)
+        self.assertIn('id="mic-select"', r.text)
+        self.assertIn('id="speaker-select"', r.text)
+        self.assertIn('id="cam-select"', r.text)
+        self.assertIn('id="btn-refresh-devices"', r.text)
+        self.assertIn('id="remote-media"', r.text)
+
+    def test_live_session_wires_device_switching_and_remote_audio(self):
+        self._mock_authenticated_live_session()
+
+        r = self.client.get("/live-session?space_id=space-1", cookies={"marvain_access_token": "test-token"})
+
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("enumerateDevices", r.text)
+        self.assertIn("getUserMedia({audio: true})", r.text)
+        self.assertIn("switchActiveDevice('audioinput'", r.text)
+        self.assertIn("switchActiveDevice('videoinput'", r.text)
+        self.assertIn("setSinkId", r.text)
+        self.assertIn("Speaker selection is not supported in this browser", r.text)
+        self.assertIn("Default output only", r.text)
+        self.assertIn("createElement('audio')", r.text)
+        self.assertIn("TrackSubscribed", r.text)
+        self.assertIn("Join a live session before enabling microphone", r.text)
+        self.assertIn("Join a live session before enabling camera", r.text)
+        self.assertIn("camera_enabled_but_visual_analysis_unavailable", r.text)
+        self.assertIn("waitForCameraFrame", r.text)
+        self.assertIn("waitForVisualAck", r.text)
+        self.assertIn("requestAnimationFrame", r.text)
+        self.assertIn("video.muted = true", r.text)
+        self.assertIn("await video.play()", r.text)
+        self.assertIn("browser did not produce a current frame", r.text)
+        self.assertIn("document.addEventListener('DOMContentLoaded'", r.text)
+        self.assertIn("window.Marvain.wsOn('message'", r.text)
+        self.assertNotIn("\nMarvain.wsOn('message'", r.text)
+        self.assertIn("Camera is enabled, but no camera preview is available for the agent", r.text)
+        self.assertIn("Camera is enabled, but the agent did not acknowledge visual access", r.text)
+        self.assertIn("Agent vision failed", r.text)
+        self.assertIn("if (!payload.ok)", r.text)
+
+
 class TestWebSocketContext(unittest.TestCase):
     """Tests for WebSocket context in templates."""
 
@@ -2537,10 +2874,12 @@ class TestWebSocketContext(unittest.TestCase):
         """WS auth token endpoint should mint a Marvain session token, not return OAuth cookies."""
         from agent_hub.session_tokens import verify_ws_session_token
 
-        self.mod._gui_get_user = mock.Mock(
-            return_value=mock.Mock(user_id="user-1", cognito_sub="sub-1", email="test@example.com")
-        )
-        r = self.client.get("/api/ws-auth-token", cookies={"marvain_access_token": "test-token"})
+        user = self.mod.AuthenticatedUser(user_id="user-1", cognito_sub="sub-1", email="test@example.com")
+        with (
+            mock.patch.object(self.mod.test_api_module, "authenticate_user_access_token", return_value=user),
+            mock.patch.object(self.mod.test_api_module, "_get_db"),
+        ):
+            r = self.client.get("/api/ws-auth-token", headers={"Authorization": "Bearer test-token"})
         self.assertEqual(r.status_code, 200)
         data = r.json()
         self.assertEqual(data["token_type"], "marvain_session")
@@ -2551,8 +2890,7 @@ class TestWebSocketContext(unittest.TestCase):
         self.assertEqual(r.headers.get("cache-control"), "no-store")
 
     def test_ws_auth_token_api_requires_auth(self):
-        """WS auth token endpoint should require GUI authentication."""
-        self.mod._gui_get_user = mock.Mock(return_value=None)
+        """A raw OAuth cookie is not an authenticated user."""
         r = self.client.get("/api/ws-auth-token", cookies={"marvain_access_token": "test-token"})
         self.assertEqual(r.status_code, 401)
 
@@ -2588,6 +2926,9 @@ class TestWebSocketContext(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertIn("document.readyState === 'loading'", r.text)
         self.assertIn("connectWhenReady()", r.text)
+        self.assertIn("wsMaxAuthRefreshAttempts", r.text)
+        self.assertIn("wsConnectInFlight", r.text)
+        self.assertIn("Browser real-time authentication failed", r.text)
 
 
 class TestProfileGui(unittest.TestCase):
