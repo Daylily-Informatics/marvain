@@ -1615,6 +1615,53 @@ def retirement_network(*, ctx: Any) -> dict[str, Any]:
     return networks
 
 
+def retire_build_assets(*, ctx: Any, inventory: Path, apply: bool) -> dict[str, Any]:
+    """Empty only the inventoried release stack's source bucket and container repositories."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    name = ctx.env.stack_name + "-release-prerequisites"
+    stack = json.loads(inventory.read_text())["stacks"][name]
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    cfn = session.client("cloudformation")
+    resources = {}
+    for page in cfn.get_paginator("list_stack_resources").paginate(StackName=stack["stack_id"]):
+        for row in page["StackResourceSummaries"]:
+            key = row["LogicalResourceId"]
+            if key not in {"SourceBucket", "RecognitionRepository", "DotRepository", "WorkerRepository"}:
+                continue
+            resource = stack["resources"][key]
+            if (resource["id"] != row["PhysicalResourceId"] or resource["policy"]
+                    or not resource["id"].startswith(name + "-")):
+                raise ConfigError(f"Release asset identity or retention mismatch for {key}")
+            resources[key] = resource["id"]
+    bucket = resources["SourceBucket"]
+    repositories = [resources[k] for k in ("RecognitionRepository", "DotRepository", "WorkerRepository")]
+    if not apply:
+        return {"stack": stack["stack_id"], "targets": resources}
+    s3 = session.client("s3")
+    ecr = session.client("ecr")
+    removed = {}
+    for repo in repositories:
+        digests = [image["imageDigest"] for page in ecr.get_paginator("describe_images").paginate(repositoryName=repo)
+                   for image in page["imageDetails"]]
+        removed[repo] = 0
+        for i in range(0, len(digests), 100):
+            response = ecr.batch_delete_image(repositoryName=repo,
+                                              imageIds=[{"imageDigest": d} for d in digests[i:i + 100]])
+            if response["failures"]:
+                raise ConfigError(f"ECR deletion failed on {repo}: {response['failures']}")
+            removed[repo] += len(response["imageIds"])
+    removed[bucket] = 0
+    for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket):
+        objects = [{"Key": item["Key"], "VersionId": item["VersionId"]}
+                   for group in ("Versions", "DeleteMarkers") for item in page.get(group, [])]
+        if objects:
+            response = s3.delete_objects(Bucket=bucket, Delete={"Objects": objects})
+            if response.get("Errors"):
+                raise ConfigError(f"Release bucket deletion failed: {response['Errors'][0]['Code']}")
+            removed[bucket] += len(response["Deleted"])
+    return {"stack": stack["stack_id"], "deleted": removed}
+
+
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:
     """Read provider recovery limits and the exact resumption settings for Marvain's write paths."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)

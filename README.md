@@ -154,8 +154,19 @@ names only. The network command lists VPC interfaces and active peerings
 in the selected deployment region. Neither covers external OAuth clients,
 third-party integrations or all access through shared AWS accounts.
 Present affected resources, users, retention and unresolved
-dependencies before asking for destructive approval. Neither command
-deletes anything or authorizes a teardown.
+dependencies before asking for destructive approval. These read commands
+do not authorize teardown.
+
+After explicit retirement approval, select the original inventory receipt
+for `deployment retire-build-assets --inventory "$INVENTORY"`. The default
+lists the source bucket and three ECR repositories owned by the release
+prerequisite stack. Adding `--apply` permanently removes their object
+versions and image digests. Application artifact and audit buckets are
+outside this command. Keep the build assets if the release must be
+redeployable without a rebuild. The command does not delete stacks.
+Use CloudFormation's final stack disposition to record each deletion.
+Resolve a failed deletion through the administrator before retrying.
+The normal deployment role cannot perform a full teardown.
 
 ### Recover a failed application update
 

@@ -801,6 +801,25 @@ def deployment_retirement_network() -> None:
         raise ClickException(str(exc)) from exc
 
 
+def deployment_retire_assets(
+    inventory: str = Option(..., "--inventory", help="Private retirement-inventory receipt."),
+    apply: bool = Option(False, "--apply", help="Permanently delete release objects and images."),
+) -> CommandPlan:
+    """List or permanently remove the selected release stack's build assets after approval."""
+    from botocore.exceptions import BotoCoreError, ClientError
+    from marvain_cli.deployment import retire_build_assets
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _json(retire_build_assets(ctx=ctx, inventory=Path(inventory), apply=apply))
+        except (BotoCoreError, ClientError, ConfigError, KeyError, OSError, ValueError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "inventory": inventory, "apply": apply})
+
+
 def deployment_maintenance_inputs() -> None:
     """Capture Aurora recovery settings, writer resources and original service states without pausing traffic."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1711,6 +1730,7 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("retirement-consumers", deployment_retirement_consumers, required_policy(supports_json=True)),
             ("retirement-references", deployment_retirement_references, required_policy(supports_json=True)),
             ("retirement-network", deployment_retirement_network, required_policy(supports_json=True)),
+            ("retire-build-assets", deployment_retire_assets, required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
