@@ -125,6 +125,30 @@ The operator's local configuration path must never become the hosted identity.
    Use the CloudFormation disposition for deployment and the LiveKit room
    dispatch for routing. Keep the writer paused if the data cutover stops.
 
+### Identify databases and consumers before retirement
+
+Use the personal Ohio operator profile with the original environment.
+Run these read-only commands before taking down the stack or its Data API.
+Keep their output in the private maintenance record.
+
+```bash
+operator=(marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT"
+          --profile "$OPERATOR_PROFILE" --region "$REGION" deployment)
+"${operator[@]}" retirement-inventory
+"${operator[@]}" retirement-consumers
+```
+
+The inventory includes the selected stack and names prefixed with its name
+and a hyphen. Review each independently. A null policy means the template
+omits DeletionPolicy. AWS applies the resource type's default. The consumer
+report identifies database owners, logins, current client sessions and
+matching regional CloudFormation parameters. Paused applications may have
+no sessions. Shared credentials, hard-coded clients and historical users
+cannot be excluded by this report. Check the deployed template for internal
+references. Present affected resources, users, retention and unresolved
+dependencies before asking for destructive approval. Neither command
+deletes anything or authorizes a teardown.
+
 ### Recover a failed application update
 
 Keep the saved maintenance record and keep traffic paused. The database

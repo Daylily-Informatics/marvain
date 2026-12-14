@@ -761,6 +761,26 @@ def rollback_iam_events_cmd(
         raise ClickException(str(exc)) from exc
 
 
+def deployment_retirement_inventory() -> None:
+    """List the selected stack family, database names and explicit deletion policies."""
+    from botocore.exceptions import BotoCoreError, ClientError
+    from marvain_cli.deployment import retirement_inventory
+    try:
+        _json(retirement_inventory(ctx=_load()))
+    except (BotoCoreError, ClientError, ConfigError, KeyError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_retirement_consumers() -> None:
+    """Identify cluster database users and regional stack references before retirement."""
+    from botocore.exceptions import BotoCoreError, ClientError
+    from marvain_cli.deployment import retirement_consumers
+    try:
+        _json(retirement_consumers(ctx=_load()))
+    except (BotoCoreError, ClientError, ConfigError, KeyError, ValueError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
 def deployment_maintenance_inputs() -> None:
     """Capture Aurora recovery settings, writer resources and original service states without pausing traffic."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1667,6 +1687,8 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("continue-rollback", deployment_continue_rollback, required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("stack-failures", deployment_failures_cmd, required_policy(supports_json=True)),
             ("rollback-iam-events", rollback_iam_events_cmd, required_policy(supports_json=True)),
+            ("retirement-inventory", deployment_retirement_inventory, required_policy(supports_json=True)),
+            ("retirement-consumers", deployment_retirement_consumers, required_policy(supports_json=True)),
             ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),

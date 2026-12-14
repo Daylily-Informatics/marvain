@@ -1455,6 +1455,85 @@ def rollback_iam_events(*, ctx: Any, started_at: str) -> dict[str, Any]:
     return {"stack": stack, "operations": operations}
 
 
+def retirement_inventory(*, ctx: Any) -> dict[str, Any]:
+    """Inspect stack dispositions and database identities without returning templates or secrets."""
+    import yaml
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    cfn = session.client("cloudformation")
+    root = ctx.env.stack_name
+    stacks = {}
+    for page in cfn.get_paginator("describe_stacks").paginate():
+        for stack in page["Stacks"]:
+            name = stack["StackName"]
+            if name != root and not name.startswith(root + "-"):
+                continue
+            key = stack["StackId"]
+            template = cfn.get_template(StackName=key, TemplateStage="Processed")["TemplateBody"]
+            if isinstance(template, str):
+                template = yaml.load(template, Loader=yaml.BaseLoader)
+            resources = {}
+            for batch in cfn.get_paginator("list_stack_resources").paginate(StackName=key):
+                for row in batch["StackResourceSummaries"]:
+                    if row["ResourceStatus"] == "DELETE_COMPLETE":
+                        continue
+                    logical = row["LogicalResourceId"]
+                    spec = template["Resources"][logical]
+                    kind = row["ResourceType"]
+                    policy = spec.get("DeletionPolicy")
+                    if policy or kind in {"AWS::RDS::DBCluster", "AWS::RDS::DBInstance", "AWS::DynamoDB::Table",
+                                         "AWS::S3::Bucket", "AWS::ECR::Repository", "AWS::Cognito::UserPool",
+                                         "AWS::SecretsManager::Secret", "AWS::EC2::Instance", "AWS::ECS::Service"}:
+                        entry = {"type": kind, "policy": policy, "id": row.get("PhysicalResourceId")}
+                        if kind == "AWS::RDS::DBCluster":
+                            db = session.client("rds").describe_db_clusters(
+                                DBClusterIdentifier=row["PhysicalResourceId"])["DBClusters"][0]
+                            entry.update({k: db.get(k) for k in ("DatabaseName", "EngineVersion", "MasterUsername",
+                                         "DeletionProtection", "DBClusterArn", "Status", "HttpEndpointEnabled")})
+                        resources[logical] = entry
+            stacks[name] = {"stack_id": key, "status": stack["StackStatus"], "role": stack.get("RoleARN"),
+                            "protected": stack["EnableTerminationProtection"], "resources": resources}
+    return {"region": ctx.env.aws_region, "stacks": stacks}
+
+
+def retirement_consumers(*, ctx: Any) -> dict[str, Any]:
+    """Identify cluster login roles and sessions and regional stack references, excluding secret values."""
+    from marvain_cli.ops import _db_outputs
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    cluster, secret, database = _db_outputs(ctx, dry_run=False, owner=True)
+    client = session.client("rds-data")
+    def query(sql: str) -> list[dict[str, Any]]:
+        result = client.execute_statement(resourceArn=cluster, secretArn=secret, database=database,
+                                          sql=sql, formatRecordsAs="JSON")
+        return json.loads(result["formattedRecords"])
+
+    cfn = session.client("cloudformation")
+    stacks = [s for page in cfn.get_paginator("describe_stacks").paginate() for s in page["Stacks"]]
+    selected = next(s for s in stacks if s["StackName"] == ctx.env.stack_name)
+    identifiers = {cluster.split(":")[-1]}
+    identifiers.update(o["OutputValue"] for o in selected["Outputs"]
+                       if o["OutputKey"] in {"WsConnectionsTableName", "WsSubscriptionsTableName", "MarvainAuroraEndpoint"})
+    references = {}
+    for stack in stacks:
+        params = {p["ParameterKey"]: p["ParameterValue"] for p in stack.get("Parameters", [])}
+        matches = [k for k, value in params.items() if any(i in value for i in identifiers)]
+        if matches:
+            references[stack["StackName"]] = matches
+    return {
+        "cluster": cluster, "database": database, "stack_parameter_references": references,
+        "databases": query("SELECT datname, pg_get_userbyid(datdba) AS owner FROM pg_database WHERE NOT datistemplate"),
+        "logins": query("SELECT rolname, has_database_privilege(oid,current_database(),'CONNECT') AS can_connect "
+                        "FROM pg_roles WHERE rolcanlogin ORDER BY rolname"),
+        "sessions": query("SELECT datname, usename, application_name, state, count(*) AS sessions "
+                          "FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() "
+                          "GROUP BY datname, usename, application_name, state"),
+        "schema_owners": query("SELECT nspname,pg_get_userbyid(nspowner) AS owner FROM pg_namespace "
+                               "WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema'"),
+    }
+
+
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:
     """Read provider recovery limits and the exact resumption settings for Marvain's write paths."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
