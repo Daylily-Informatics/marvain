@@ -140,6 +140,21 @@ issued since that recovery point before resuming any writer. Restore only
 the consumers, schedules, responder count and entry points that were active
 in the maintenance record.
 
+Use `deployment maintenance-traffic --record "$RECORD" --phase close-ingress`
+to pause the producer schedules, responder, Hub and WebSocket entry points.
+Leave delivery enabled while outstanding work completes. After draining, use
+`--phase pause-consumers` to pause the dispatcher, queue mappings and other
+functions. Allow invocations already running to finish. Keep the original
+private record for both resumption phases. After an authorized recovery or
+successful cutover, run `--phase resume-consumers`, then `--phase open-ingress`.
+Restore a completed deployment only after its runtime bindings are ready.
+
+For an approved in-place major change, after the final recovery capture, use
+`deployment upgrade-aurora --cluster "$CLUSTER" --version-target "$VERSION" --cluster-parameter-group "$CLUSTER_GROUP" --instance-parameter-group "$INSTANCE_GROUP"`.
+Adding `--apply` submits the change immediately. Record the RDS request ID.
+Use RDS lifecycle events to follow the change. An accepted request does not
+establish the writer patch required by `tapdb aurora version`.
+
 ## Implementation Status
 
 Current implementation status is generated from repository checks in

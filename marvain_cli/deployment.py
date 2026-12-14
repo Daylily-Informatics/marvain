@@ -1148,6 +1148,107 @@ def migration_backlog(*, ctx: Any) -> dict[str, Any]:
             "approximate_queue_counts": queues}
 
 
+def maintenance_traffic(*, ctx: Any, record: Path, phase: str) -> dict[str, Any]:
+    """Pause producers, then consumers. Restore recorded settings in the opposite order."""
+    import time
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    if phase not in {"close-ingress", "pause-consumers", "resume-consumers", "open-ingress"}:
+        raise ConfigError("Choose close-ingress, pause-consumers, resume-consumers or open-ingress")
+    if not record.is_absolute():
+        raise ConfigError("Provide the absolute maintenance-inputs record")
+    original = json.loads(record.read_text(encoding="utf-8"))
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    cfn = session.client("cloudformation")
+    stack = cfn.describe_stacks(StackName=ctx.env.stack_name)["Stacks"][0]
+    if stack["StackId"] != original["stack"]:
+        raise ConfigError("Maintenance record is for another stack")
+    resources = _stack_resources(cfn, stack["StackId"])
+    functions, events = session.client("lambda"), session.client("events")
+    ingress = {"HubApiFunction", "WsConnectFunction", "WsDisconnectFunction", "WsMessageFunction"}
+    producer = phase in {"close-ingress", "open-ingress"}
+    pause = phase in {"close-ingress", "pause-consumers"}
+    selected = original["reserved_concurrency"]
+    done: list[str] = []
+
+    def throttle() -> None:
+        for name, previous in selected.items():
+            if (name in ingress) != producer or previous == 0:
+                continue
+            function = resources[name][1]
+            if pause:
+                functions.put_function_concurrency(FunctionName=function, ReservedConcurrentExecutions=0)
+            elif previous is None:
+                functions.delete_function_concurrency(FunctionName=function)
+            else:
+                functions.put_function_concurrency(FunctionName=function, ReservedConcurrentExecutions=previous)
+            done.append(name)
+
+    def schedules() -> None:
+        for name, state in original["rules"].items():
+            if state != "ENABLED" or (name == "SemanticOutboxDispatcherSchedule") == producer:
+                continue
+            operation = events.disable_rule if pause else events.enable_rule
+            operation(Name=resources[name][1])
+            done.append(name)
+
+    def mappings() -> None:
+        target = "Disabled" if pause else "Enabled"
+        for name, previous in original["mappings"].items():
+            if previous["state"] != "Enabled":
+                continue
+            uid = resources[name][1]
+            if uid != previous["uuid"]:
+                raise ConfigError(f"Replaced mapping requires a new maintenance record: {name}")
+            result = functions.update_event_source_mapping(UUID=uid, Enabled=not pause)
+            while result["State"] in {"Enabling", "Disabling", "Updating"}:
+                time.sleep(2)
+                result = functions.get_event_source_mapping(UUID=uid)
+            if result["State"] != target:
+                raise ConfigError(f"{name} ended in {result['State']}")
+            done.append(name)
+
+    def responder() -> None:
+        if original["responder"]["desiredCount"]:
+            scale_hosted_worker(ctx=ctx, count=0 if pause else original["responder"]["desiredCount"])
+            done.append("AgentWorkerService")
+
+    if phase == "close-ingress":
+        schedules()
+        responder()
+        throttle()
+    elif phase == "pause-consumers":
+        schedules()
+        mappings()
+        throttle()
+    elif phase == "resume-consumers":
+        throttle()
+        mappings()
+        schedules()
+    else:
+        throttle()
+        responder()
+        schedules()
+    return {"stack": original["stack"], "phase": phase, "resources": done}
+
+
+def upgrade_aurora(*, ctx: Any, cluster: str, version: str, cluster_group: str, instance_group: str) -> dict[str, str]:
+    """Submit an explicitly authorized in-place major upgrade. RDS owns its asynchronous lifecycle."""
+    from marvain_cli.ops import aws_stack_outputs
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    arn = aws_stack_outputs(ctx, dry_run=False)["DbClusterArn"]
+    if arn != f"arn:aws:rds:{ctx.env.aws_region}:108782052779:cluster:{cluster}":
+        raise ConfigError("Select the exact Aurora cluster belonging to this stack")
+    rds = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds")
+    result = rds.modify_db_cluster(
+        DBClusterIdentifier=cluster, EngineVersion=version, AllowMajorVersionUpgrade=True, ApplyImmediately=True,
+        DBClusterParameterGroupName=cluster_group, DBInstanceParameterGroupName=instance_group,
+    )
+    return {"cluster": cluster, "requested_version": version, "status": result["DBCluster"]["Status"],
+            "request_id": result["ResponseMetadata"]["RequestId"]}
+
+
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:
     """Read provider recovery limits and the exact resumption settings for Marvain's write paths."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)

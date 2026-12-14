@@ -602,6 +602,51 @@ def deployment_migration_backlog() -> None:
         raise ClickException(str(exc)) from exc
 
 
+def deployment_maintenance_traffic(
+    record: str = Option(..., "--record"), phase: str = Option(..., "--phase"),
+) -> CommandPlan:
+    """Operate the selected Marvain stack in explicit ingress and consumer phases."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import maintenance_traffic
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _json(maintenance_traffic(ctx=ctx, record=Path(record), phase=phase))
+        except (BotoCoreError, ClientError, ConfigError, OSError, ValueError, KeyError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "record": record, "phase": phase})
+
+
+def deployment_upgrade_aurora(
+    cluster: str = Option(..., "--cluster"), version: str = Option(..., "--version-target"),
+    cluster_group: str = Option(..., "--cluster-parameter-group"),
+    instance_group: str = Option(..., "--instance-parameter-group"),
+    apply: bool = Option(False, "--apply", help="Submit the irreversible engine upgrade immediately."),
+) -> CommandPlan:
+    """Request a major upgrade only after approved downtime and final source recovery capture."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import upgrade_aurora
+
+    ctx = _load()
+    arguments = dict(cluster=cluster, version=version, cluster_group=cluster_group, instance_group=instance_group)
+
+    def execute() -> None:
+        if not apply:
+            _json({"stack": ctx.env.stack_name, "action": "plan", **arguments})
+            return
+        try:
+            _json(upgrade_aurora(ctx=ctx, **arguments))
+        except (BotoCoreError, ClientError, ConfigError, KeyError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "apply": apply, **arguments})
+
+
 def deployment_maintenance_inputs() -> None:
     """Capture Aurora recovery settings, writer resources and original service states without pausing traffic."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1498,6 +1543,9 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("database-power", deployment_database_power, required_policy(mutates_state=True, supports_json=True)),
             ("await-snapshot", deployment_await_snapshot, required_policy(supports_json=True, long_running=True)),
             ("migration-backlog", deployment_migration_backlog, required_policy(supports_json=True)),
+            ("maintenance-traffic", deployment_maintenance_traffic, required_policy(mutates_state=True, supports_json=True, long_running=True), apply_plan),
+            ("upgrade-aurora", deployment_upgrade_aurora,
+             required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
