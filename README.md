@@ -125,6 +125,41 @@ The operator's local configuration path must never become the hosted identity.
    Use the CloudFormation disposition for deployment and the LiveKit room
    dispatch for routing. Keep the writer paused if the data cutover stops.
 
+### Recover a failed application update
+
+Keep the saved maintenance record and keep traffic paused. The database
+conversion runs independently of CloudFormation. An application rollback
+does not undo the database conversion. Never reopen the previous Hub or
+responder against an incompatible schema.
+
+Use the original stack events to identify both the first deployment error
+and any failure to reverse changes. For example, a change set that only
+references existing queues and the Aurora cluster can still require
+`sqs:GetQueueAttributes` and `rds:DescribeDBClusters` on the execution
+role. Use `marvain deployment resource-ids` with the explicit operator
+profile to identify the stack-owned targets for the administrator.
+
+If the stack reaches `UPDATE_ROLLBACK_FAILED`, use the original maintenance
+record to show the target and its associated execution role.
+
+```bash
+marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" \
+  --profile "$OPERATOR_PROFILE" --region "$REGION" deployment continue-rollback \
+  --record "$RECORD"
+```
+
+Resolve the rollback failure with the administrator before using `--apply`.
+Restoring a role's previous configuration can require removing a newly
+attached boundary. Limit any temporary recovery authority to the affected
+roles and specific boundary and remove it after use. Obtain approval for
+the rollback's resource changes. The command continues the rollback
+without forcing completion, skipping resources or passing a new role.
+The request ID records submission. Follow the stack through
+`UPDATE_ROLLBACK_COMPLETE` using `marvain status` with the same operator
+settings. If it fails again, use the new failure event to scope recovery.
+Retry the selected tagged release only after addressing the original
+deployment error. See [ContinueUpdateRollback](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_ContinueUpdateRollback.html).
+
 ### Maintenance and recovery
 
 Use the operator environment in [the Conda definition](environment.yaml).

@@ -916,6 +916,8 @@ def _stack_resources(cfn: Any, stack: str) -> dict[str, tuple[str, str]]:
             "AWS::IAM::Role", "AWS::Lambda::Function", "AWS::ApiGateway::RestApi",
             "AWS::ApiGatewayV2::Api", "AWS::S3::Bucket", "AWS::Cognito::UserPool", "AWS::DynamoDB::Table",
             "AWS::Lambda::EventSourceMapping", "AWS::ECS::Service", "AWS::Events::Rule",
+            "AWS::SQS::Queue", "AWS::RDS::DBCluster", "AWS::CloudWatch::Alarm",
+            "AWS::StepFunctions::StateMachine", "AWS::ApiGateway::Resource", "AWS::ApiGatewayV2::Integration",
         }
     }
 
@@ -1377,6 +1379,28 @@ def aurora_capacity(
         "requested": requested, "capacity": updated["ServerlessV2ScalingConfiguration"],
         "request_id": result["ResponseMetadata"]["RequestId"],
     }
+
+
+def continue_rollback(*, ctx: Any, record: Path, apply: bool) -> dict[str, str]:
+    """Resume CloudFormation recovery on the paused stack using its attached execution role."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    if not record.is_absolute():
+        raise ConfigError("Provide the absolute maintenance-inputs record")
+    original = json.loads(record.read_text(encoding="utf-8"))
+    cfn = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("cloudformation")
+    stack = cfn.describe_stacks(StackName=ctx.env.stack_name)["Stacks"][0]
+    if stack["StackId"] != original["stack"]:
+        raise ConfigError("Maintenance record is for another stack")
+    expected = f"arn:aws:iam::108782052779:role/{ctx.env.stack_name}-cloudformation-execution"
+    if stack.get("RoleARN") != expected:
+        raise ConfigError("The stack is not using its approved CloudFormation execution role")
+    result = {"stack": stack["StackId"], "execution_role": expected, "status": stack["StackStatus"]}
+    if not apply:
+        return result
+    if stack["StackStatus"] != "UPDATE_ROLLBACK_FAILED":
+        raise ConfigError(f"Cannot continue rollback from {stack['StackStatus']}")
+    response = cfn.continue_update_rollback(StackName=stack["StackId"])
+    return {**result, "status": "submitted", "request_id": response["ResponseMetadata"]["RequestId"]}
 
 
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:

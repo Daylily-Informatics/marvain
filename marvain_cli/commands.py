@@ -713,6 +713,26 @@ def deployment_aurora_capacity(
                           "min_acu": minimum, "max_acu": maximum})
 
 
+def deployment_continue_rollback(
+    record: str = Option(..., "--record", help="Absolute maintenance-inputs JSON path for the paused stack."),
+    apply: bool = Option(False, "--apply", help="Resume the failed rollback without skipping resources."),
+) -> CommandPlan:
+    """Show the stack and role or continue its rollback after resolving the failure."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import continue_rollback
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _json(continue_rollback(ctx=ctx, record=Path(record), apply=apply))
+        except (BotoCoreError, ClientError, ConfigError, KeyError, OSError, ValueError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "record": record, "apply": apply})
+
+
 def deployment_maintenance_inputs() -> None:
     """Capture Aurora recovery settings, writer resources and original service states without pausing traffic."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1616,6 +1636,7 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("upgrade-events", deployment_upgrade_events, required_policy(supports_json=True)),
             ("upgrade-diagnostics", deployment_upgrade_diagnostics, required_policy(supports_json=True)),
             ("aurora-capacity", deployment_aurora_capacity, required_policy(mutates_state=True, supports_json=True), apply_plan),
+            ("continue-rollback", deployment_continue_rollback, required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
