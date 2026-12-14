@@ -716,6 +716,57 @@ def deployment_await_upgrade(
         raise ClickException(str(exc)) from exc
 
 
+def deployment_upgrade_events(
+    started_at: str = Option(..., "--started-at", help="ISO timestamp of the upgrade request with UTC offset"),
+) -> None:
+    """Read the cluster and instance events for a provider upgrade attempt."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import upgrade_events
+
+    try:
+        _json(upgrade_events(ctx=_load(), started_at=started_at))
+    except (BotoCoreError, ClientError, ConfigError, ValueError, KeyError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_upgrade_diagnostics(
+    started_at: str = Option(..., "--started-at", help="ISO timestamp of the upgrade request with UTC offset"),
+) -> None:
+    """Report failure messages from RDS writer upgrade logs."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import upgrade_diagnostics
+
+    try:
+        _json(upgrade_diagnostics(ctx=_load(), started_at=started_at))
+    except (BotoCoreError, ClientError, ConfigError, ValueError, KeyError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_aurora_capacity(
+    cluster: str = Option(..., "--cluster"),
+    minimum: float = Option(..., "--min-acu", help="Minimum Aurora Serverless v2 capacity in ACUs."),
+    maximum: float = Option(..., "--max-acu", help="Maximum Aurora Serverless v2 capacity in ACUs."),
+    apply: bool = Option(False, "--apply", help="Apply the selected capacity range immediately."),
+) -> CommandPlan:
+    """Capture the original capacity range or apply an explicit maintenance or restoration range."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import aurora_capacity
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _json(aurora_capacity(ctx=ctx, cluster=cluster, minimum=minimum, maximum=maximum, apply=apply))
+        except (BotoCoreError, ClientError, ConfigError, KeyError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "cluster": cluster, "apply": apply,
+                          "min_acu": minimum, "max_acu": maximum})
+
+
 def deployment_maintenance_inputs() -> None:
     """Capture Aurora recovery settings, writer resources and original service states without pausing traffic."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1616,6 +1667,9 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("upgrade-aurora", deployment_upgrade_aurora,
              required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("await-upgrade", deployment_await_upgrade, required_policy(supports_json=True, long_running=True)),
+            ("upgrade-events", deployment_upgrade_events, required_policy(supports_json=True)),
+            ("upgrade-diagnostics", deployment_upgrade_diagnostics, required_policy(supports_json=True)),
+            ("aurora-capacity", deployment_aurora_capacity, required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),

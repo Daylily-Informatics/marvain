@@ -1262,20 +1262,121 @@ def await_upgrade(*, ctx: Any, version: str, started_at: str) -> dict[str, str]:
         raise ConfigError("Specify the upgrade request time with an explicit UTC offset")
     cluster = aws_stack_outputs(ctx, dry_run=False)["DbClusterArn"].split(":cluster:")[-1]
     rds = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds")
+    observed_upgrade = False
     while True:
         current = rds.describe_db_clusters(DBClusterIdentifier=cluster)["DBClusters"][0]
-        state = current["Status"]
-        if state == "available" and current["EngineVersion"] == version:
+        state, actual = current["Status"], current["EngineVersion"]
+        if state == "available" and actual == version:
             return {"cluster": cluster, "version": version, "status": state}
         if state.startswith(("failed", "incompatible", "inaccessible", "deleting", "restore-error")):
             raise ConfigError(f"Aurora upgrade ended in {state} for {cluster}")
-        if state == "available" and not current.get("PendingModifiedValues", {}).get("EngineVersion"):
-            events = rds.describe_events(SourceType="db-cluster", SourceIdentifier=cluster, StartTime=started)
-            for event in events["Events"]:
-                message = event["Message"]
-                if re.search(r"upgrade|precheck", message, re.I) and re.search(r"fail|cancel|abort|unable", message, re.I):
-                    raise ConfigError(f"RDS reported an unsuccessful upgrade for {cluster}: {message}")
+        observed_upgrade |= state == "upgrading"
+        pending = current.get("PendingModifiedValues") or {}
+        if state == "available" and not pending.get("EngineVersion"):
+            for page in rds.get_paginator("describe_events").paginate(
+                SourceType="db-cluster", SourceIdentifier=cluster, StartTime=started,
+            ):
+                for event in page["Events"]:
+                    message = event["Message"]
+                    if re.search(r"upgrade|precheck", message, re.I) and re.search(
+                        r"fail|cancel|abort|unable|can\s*not|could not|rolled back", message, re.I
+                    ):
+                        raise ConfigError(f"RDS reported an unsuccessful upgrade for {cluster}: {message}")
+            if observed_upgrade:
+                raise ConfigError(
+                    f"{cluster} returned to {actual} without a pending upgrade to {version}. "
+                    "Consult deployment upgrade-events and upgrade-diagnostics for this request."
+                )
         sleep(30)
+
+
+def upgrade_events(*, ctx: Any, started_at: str) -> dict[str, Any]:
+    """Read the provider's dated outcomes for the cluster and its instances, including rolled-back attempts."""
+    from datetime import datetime
+
+    from marvain_cli.ops import aws_stack_outputs
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    started = datetime.fromisoformat(started_at)
+    if started.tzinfo is None:
+        raise ConfigError("Specify the upgrade request time with an explicit UTC offset")
+    cluster = aws_stack_outputs(ctx, dry_run=False)["DbClusterArn"].split(":cluster:")[-1]
+    rds = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds")
+    current = rds.describe_db_clusters(DBClusterIdentifier=cluster)["DBClusters"][0]
+    sources = [("db-cluster", cluster)]
+    sources.extend(("db-instance", row["DBInstanceIdentifier"]) for row in current["DBClusterMembers"])
+    history = []
+    for kind, identifier in sources:
+        for page in rds.get_paginator("describe_events").paginate(
+            SourceType=kind, SourceIdentifier=identifier, StartTime=started,
+        ):
+            history.extend(
+                {"date": event["Date"].isoformat(), "source": kind, "message": event["Message"]}
+                for event in page["Events"]
+            )
+    return {"cluster": cluster, "status": current["Status"], "version": current["EngineVersion"],
+            "events": sorted(history, key=lambda row: row["date"])}
+
+
+def upgrade_diagnostics(*, ctx: Any, started_at: str) -> dict[str, Any]:
+    """Limit Aurora upgrade diagnostics to provider upgrade logs and failure lines."""
+    from datetime import datetime
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    started = datetime.fromisoformat(started_at)
+    if started.tzinfo is None:
+        raise ConfigError("Specify the upgrade request time with an explicit UTC offset")
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    writer = session.client("cloudformation").describe_stack_resource(
+        StackName=ctx.env.stack_name, LogicalResourceId="AuroraInstance",
+    )["StackResourceDetail"]["PhysicalResourceId"]
+    rds = session.client("rds")
+    reports = []
+    for page in rds.get_paginator("describe_db_log_files").paginate(
+        DBInstanceIdentifier=writer, FileLastWritten=int(started.timestamp() * 1000), FilenameContains="upgrade",
+    ):
+        for item in page["DescribeDBLogFiles"]:
+            filename = item["LogFileName"]
+            response = rds.download_db_log_file_portion(
+                DBInstanceIdentifier=writer, LogFileName=filename, NumberOfLines=1000,
+            )
+            failures = []
+            for line in response["LogFileData"].splitlines():
+                if re.search(r"error:|fatal:|could not|failed|cannot|not supported|incompatible|failure|not allowed", line, re.I):
+                    if not re.search(r"password|secret|token|credential|parameters:|statement:|command was:|connection string", line, re.I):
+                        failures.append(line[:300])
+            reports.append({"log": filename, "failures": failures[-8:]})
+    return {"instance": writer, "logs": reports}
+
+
+def aurora_capacity(
+    *, ctx: Any, cluster: str, minimum: float, maximum: float, apply: bool,
+) -> dict[str, Any]:
+    """Plan or request a Serverless v2 range change for the selected stack only."""
+    from marvain_cli.ops import aws_stack_outputs
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    arn = aws_stack_outputs(ctx, dry_run=False)["DbClusterArn"]
+    if arn != f"arn:aws:rds:{ctx.env.aws_region}:108782052779:cluster:{cluster}":
+        raise ConfigError("Select the exact Aurora cluster belonging to this stack")
+    rds = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds")
+    requested = {"MinCapacity": minimum, "MaxCapacity": maximum}
+    if not apply:
+        current = rds.describe_db_clusters(DBClusterIdentifier=cluster)["DBClusters"][0]
+        return {
+            "cluster": cluster, "version": current["EngineVersion"], "status": current["Status"],
+            "original": current["ServerlessV2ScalingConfiguration"], "requested": requested,
+            "pending": current.get("PendingModifiedValues"), "global_cluster": current.get("GlobalClusterIdentifier"),
+        }
+    result = rds.modify_db_cluster(
+        DBClusterIdentifier=cluster, ApplyImmediately=True, ServerlessV2ScalingConfiguration=requested,
+    )
+    updated = result["DBCluster"]
+    return {
+        "cluster": cluster, "version": updated["EngineVersion"], "status": updated["Status"],
+        "requested": requested, "capacity": updated["ServerlessV2ScalingConfiguration"],
+        "request_id": result["ResponseMetadata"]["RequestId"],
+    }
 
 
 def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:
