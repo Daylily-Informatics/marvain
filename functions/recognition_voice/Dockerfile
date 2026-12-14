@@ -3,7 +3,7 @@ ENV PYTHONUNBUFFERED=1 NUMBA_DISABLE_JIT=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREAD
 WORKDIR /var/task
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg g++ make cmake libcurl4-openssl-dev && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
-RUN pip install --no-cache-dir awslambdaric boto3 'numpy<2' resemblyzer==0.1.4 soundfile pydantic requests daylily-tapdb==7.0.13 onnxruntime pillow
+RUN pip install --no-cache-dir awslambdaric boto3 'numpy<2' resemblyzer==0.1.4 soundfile pydantic requests daylily-tapdb==15.0.2 onnxruntime pillow
 COPY functions/recognition_voice/download_dog_models.py /opt/download_dog_models.py
 RUN python /opt/download_dog_models.py
 COPY docs/licenses/dog-recognition.md /opt/dog-models/ATTRIBUTION.md

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import importlib.util
 import os
 import re
@@ -41,11 +40,6 @@ def _load_hub_api_gui_module():
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
     os.environ.setdefault("ENVIRONMENT", "test")
-    os.environ.setdefault("HTTPS_ENABLED", "false")
-    os.environ.setdefault("SESSION_SECRET_KEY", "test-session-secret")
-    os.environ.setdefault("COGNITO_DOMAIN", "auth.route-smoke.test")
-    os.environ.setdefault("COGNITO_APP_CLIENT_ID", "route-smoke-client")
-    os.environ.setdefault("COGNITO_REDIRECT_URI", "http://testserver/auth/callback")
 
     # Prevent route duplication when multiple test modules import app.py (which imports api_app and adds GUI routes
     # to the same FastAPI app object).
@@ -58,7 +52,9 @@ def _load_hub_api_gui_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(mod)
 
     _cached_hub_api_module = mod
@@ -73,16 +69,6 @@ class TestRouteSmokeGui(unittest.TestCase):
         cls.mod = _load_hub_api_gui_module()
         cls.client = TestClient(cls.mod.app, raise_server_exceptions=False)
 
-    def setUp(self) -> None:
-        # Provide Cognito config so /login and /logout can build redirect URLs without error.
-        self.mod._cfg = dataclasses.replace(
-            self.mod._cfg,
-            cognito_domain="marvain-dev.auth.us-west-2.amazoncognito.com",
-            cognito_user_pool_id="pool-123",
-            cognito_user_pool_client_id="client-123",
-            cognito_redirect_uri="http://testserver/auth/callback",
-        )
-
     def test_gui_routes_reachable(self) -> None:
         from fastapi.routing import APIRoute
 
@@ -90,7 +76,7 @@ class TestRouteSmokeGui(unittest.TestCase):
             ("GET", "/health"): {200},
             ("GET", "/logged-out"): {200},
             # /login is an external redirect; we must not follow redirects.
-            ("GET", "/login"): {302, 307},
+            ("GET", "/login"): {303},
         }
 
         routes: list[tuple[str, str]] = []

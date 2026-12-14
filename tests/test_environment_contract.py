@@ -83,13 +83,10 @@ def test_pyproject_owns_python_dependencies_and_console_script() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     dependencies = set(pyproject["project"]["dependencies"])
-    assert "cli-core-yo==2.1.1" in dependencies
-    assert "cli-core-yo==2.1.0" not in dependencies
+    assert "cli-core-yo==3.0.3" in dependencies
     assert pyproject["project"]["requires-python"] == ">=3.12"
-    assert "daylily-auth-cognito==2.1.5" in dependencies
-    assert "daylily-auth-cognito==2.1.4" not in dependencies
-    assert "daylily-tapdb[admin]==6.0.8" in dependencies
-    assert "daylily-tapdb[admin]==6.0.7" not in dependencies
+    assert "daylily-auth-cognito[web,cli]==4.0.0" in dependencies
+    assert "daylily-tapdb[gui]==15.0.2" in dependencies
     assert pyproject["tool"]["marvain"]["python"] == "3.12"
     assert pyproject["project"]["scripts"]["marvain"] == "marvain_cli.__main__:main"
     assert pyproject["tool"]["marvain"]["conda_file"] == "environment.yaml"
@@ -223,6 +220,7 @@ def test_agent_worker_is_an_explicit_egress_only_fargate_service() -> None:
     assert environment == {
         "ENV_FILE": "/dev/null",
         "LIVEKIT_URL": "LiveKitUrl",
+        "LIVEKIT_AGENT_NAME": "${AWS::StackName}-${AWS::Region}-${AWS::AccountId}",
         "HUB_API_BASE": "https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}",
         "MARVAIN_WORKER_VERSION": "AgentWorkerVersion",
         "MARVAIN_MEMORY_CLASSIFIER_PROVIDER": "openai",
@@ -334,12 +332,10 @@ def test_lambda_requirements_use_current_runtime_pins() -> None:
         encoding="utf-8"
     )
 
-    assert "daylily-auth-cognito==2.1.5" in hub_api_requirements
-    assert "daylily-auth-cognito==2.1.4" not in hub_api_requirements
-    assert "daylily-auth-cognito==2.1.5" in ws_message_requirements
-    assert "daylily-auth-cognito==2.1.4" not in ws_message_requirements
-    assert "daylily-tapdb[admin]==6.0.8" in tapdb_writer_requirements
-    assert "daylily-tapdb[admin]==6.0.7" not in tapdb_writer_requirements
+    for requirements in (hub_api_requirements, ws_message_requirements, tapdb_writer_requirements):
+        assert "daylily-auth-cognito[web,cli]==4.0.0" in requirements.splitlines()
+    assert "daylily-tapdb[gui]==15.0.2" in hub_api_requirements.splitlines()
+    assert "daylily-tapdb==15.0.2" in tapdb_writer_requirements.splitlines()
 
 
 def test_active_files_do_not_reference_obsolete_activation_or_bin_wrapper() -> None:

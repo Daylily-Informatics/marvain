@@ -22,6 +22,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Iterable, TextIO
 
+from cli_core_yo import output
+
 from marvain_cli.config import (
     ConfigError,
     ResolvedEnv,
@@ -37,6 +39,9 @@ MARVAIN_PYTHON_VERSION = (3, 12)
 MARVAIN_PYTHON_EXECUTABLE = "python3.12"
 MARVAIN_PROJECT_TAG = "project=marvain"
 REQUIRED_SAM_DEPLOY_PARAMETERS = (
+    "OperationalDbSecretArn",
+    "TapdbRuntimeSecretArn",
+    "TapdbRuntimeUsername",
     "ArtifactCorsAllowedOrigins",
     "OpenAICredentialsSecretArn",
     "LiveKitCredentialsSecretArn",
@@ -312,82 +317,14 @@ def _redact_secret(s: str, *, keep: int = 6) -> str:
     return s[:keep] + "..."
 
 
-def _cluster_identifier_from_arn(cluster_arn: str) -> str:
-    marker = ":cluster:"
-    if marker not in cluster_arn:
-        raise ConfigError("DbClusterArn is not an RDS cluster ARN")
-    identifier = cluster_arn.split(marker, 1)[1].strip()
-    if not identifier:
-        raise ConfigError("DbClusterArn does not include a cluster identifier")
-    return identifier
-
-
-def _ensure_tapdb_runtime_config(ctx: Ctx, *, resources: dict[str, Any]) -> Path | None:
-    """Create the local TapDB runtime config used by the mounted TapDB web app."""
-    existing = os.environ.get("MARVAIN_TAPDB_CONFIG_PATH") or os.environ.get("TAPDB_CONFIG_PATH")
-    if existing:
-        return Path(existing).expanduser().resolve()
-
-    cluster_arn = str(resources.get("DbClusterArn") or "").strip()
-    secret_arn = str(resources.get("DbSecretArn") or "").strip()
-    database = str(resources.get("DbName") or "").strip()
-    if not cluster_arn or not secret_arn or not database:
+def _tapdb_runtime_config() -> Path:
+    """TapDB binds a database principal to a single resolved configuration path."""
+    selected = os.environ.get("MARVAIN_TAPDB_CONFIG_PATH", "").strip()
+    if not selected or not Path(selected).is_absolute() or not Path(selected).is_file():
         raise ConfigError(
-            "TapDB runtime config requires DbClusterArn, DbSecretArn, and DbName in config resources. "
-            "Run: marvain monitor outputs --write-config"
+            "Set MARVAIN_TAPDB_CONFIG_PATH to an absolute TapDB 15 config file bound to the local runtime principal."
         )
-
-    cluster_id = _cluster_identifier_from_arn(cluster_arn)
-    data = run_json(
-        [
-            "aws",
-            "rds",
-            "describe-db-clusters",
-            *aws_cli_args(ctx.env),
-            "--db-cluster-identifier",
-            cluster_id,
-            "--output",
-            "json",
-        ],
-        env=cmd_env(ctx.env),
-        dry_run=False,
-    )
-    clusters = data.get("DBClusters") if isinstance(data, dict) else None
-    cluster = clusters[0] if isinstance(clusters, list) and clusters else {}
-    endpoint = str(cluster.get("Endpoint") or "").strip()
-    port = str(cluster.get("Port") or "").strip()
-    if not endpoint or not port:
-        raise ConfigError(f"Unable to resolve Aurora endpoint/port for cluster '{cluster_id}'")
-
-    repo_root = Path(__file__).parent.parent.resolve()
-    config_path = (
-        Path(os.getenv("XDG_CONFIG_HOME") or (Path.home() / ".config")).expanduser()
-        / "tapdb"
-        / "marvain"
-        / ctx.env.stack_name
-        / "tapdb-config.yaml"
-    )
-    cfg = {
-        "meta": {
-            "config_version": 4,
-            "client_id": "marvain",
-            "database_name": ctx.env.stack_name,
-            "owner_repo_name": "marvain",
-            "domain_registry_path": str(repo_root / "tapdb_templates" / "domain_code_registry.json"),
-            "prefix_ownership_registry_path": str(repo_root / "tapdb_templates" / "prefix_ownership_registry.json"),
-        },
-        "safety": {"safety_tier": "production", "destructive_operations": "blocked"},
-        "target": {
-            "engine_type": "aurora", "host": endpoint, "port": port, "ui_port": "8914",
-            "user": "agenthub", "database": database, "schema_name": "public", "secret_arn": secret_arn,
-            "region": ctx.env.aws_region, "aws_profile": ctx.env.aws_profile,
-            "cluster_identifier": cluster_id, "iam_auth": "false", "ssl": "true", "domain_code": "V",
-        },
-    }
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    save_config_dict(config_path, cfg)
-    config_path.chmod(0o600)
-    return config_path.resolve()
+    return Path(selected).resolve()
 
 
 def resolve_access_token(access_token: str | None) -> str:
@@ -707,7 +644,7 @@ def sam_build(ctx: Ctx, *, dry_run: bool) -> int:
 
 
 def sam_deploy(ctx: Ctx, *, dry_run: bool, guided: bool, no_confirm: bool = False,
-               prebuilt_template: str | None = None) -> int:
+               prebuilt_template: str | None = None, execution_role_arn: str | None = None) -> int:
     rc = _conda_preflight(enforce=not dry_run)
     if rc != 0:
         return rc
@@ -796,6 +733,8 @@ def sam_deploy(ctx: Ctx, *, dry_run: bool, guided: bool, no_confirm: bool = Fals
         "--tags",
         MARVAIN_PROJECT_TAG,
     ]
+    if execution_role_arn is not None:
+        cmd.extend(["--role-arn", execution_role_arn])
     if guided:
         cmd.append("--guided")
     else:
@@ -1626,6 +1565,8 @@ def _pretty_print_status(result: dict[str, Any]) -> None:
 
     print(f"\n{status_indicator} Stack: {stack}")
     print(f"   Status: {status_val if exists else 'NOT DEPLOYED'}")
+    if exists:
+        output.detail(f"CloudFormation execution role: {result.get('execution_role_arn') or 'none'}")
 
     if exists and outputs:
         print(f"\n   Resources ({len(outputs)}):")
@@ -1662,7 +1603,7 @@ def status(ctx: Ctx, *, dry_run: bool, output_json: bool = False) -> int:
     if not stacks:
         result = {"stack": ctx.env.stack_name, "exists": False}
         if output_json:
-            print(json.dumps(result, indent=2, sort_keys=True))
+            output.emit_json(result)
         else:
             _pretty_print_status(result)
         return 0
@@ -1682,10 +1623,11 @@ def status(ctx: Ctx, *, dry_run: bool, output_json: bool = False) -> int:
         "stack": ctx.env.stack_name,
         "exists": True,
         "status": stack_status,
+        "execution_role_arn": s0.get("RoleARN"),
         "outputs": outputs,
     }
     if output_json:
-        print(json.dumps(result, indent=2, sort_keys=True))
+        output.emit_json(result)
     else:
         _pretty_print_status(result)
     return 0
@@ -2091,7 +2033,6 @@ def _ensure_mkcert_certs(dry_run: bool = False) -> tuple[Path, Path] | None:
     mkcert_path = shutil.which("mkcert")
     if not mkcert_path:
         _eprint("WARNING: mkcert not found. Install with: brew install mkcert")
-        _eprint("         Falling back to HTTP mode.")
         return None
 
     # Create certs directory
@@ -2119,13 +2060,11 @@ def _ensure_mkcert_certs(dry_run: bool = False) -> tuple[Path, Path] | None:
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             _eprint(f"ERROR: mkcert failed: {result.stderr}")
-            _eprint("Falling back to HTTP mode.")
             return None
         _eprint("Certificates generated successfully.")
         return cert_path, key_path
     except Exception as e:
         _eprint(f"ERROR: Failed to run mkcert: {e}")
-        _eprint("Falling back to HTTP mode.")
         return None
 
 
@@ -2151,7 +2090,7 @@ def gui_start(
         port: Port to bind to (default: 8084)
         reload: Enable auto-reload on code changes
         foreground: Run in foreground (blocking) instead of background
-        https: Enable HTTPS (default: True). Use --no-https to disable.
+        https: Enable HTTPS. Disable only behind an HTTPS public base URL.
         cert: Path to SSL certificate file (PEM format). Auto-generated with mkcert if not provided.
         key: Path to SSL private key file (PEM format). Auto-generated with mkcert if not provided.
     """
@@ -2168,6 +2107,14 @@ def gui_start(
     if not resources:
         _eprint(f"ERROR: No resources found in config for env '{ctx.env.env}'")
         _eprint("Run 'marvain monitor outputs --write-config' to populate resources.")
+        return 2
+
+    if not resources.get("OAuthTransactionsTableName"):
+        _eprint("ERROR: OAuthTransactionsTableName is required. Run marvain monitor outputs --write-config.")
+        return 2
+    public_base_url = str(os.environ.get("PUBLIC_BASE_URL", "")).strip().rstrip("/")
+    if (public_base_url or not https) and not public_base_url.startswith("https://"):
+        _eprint("ERROR: Cognito requires HTTPS. Use --https or set an HTTPS PUBLIC_BASE_URL for a reverse proxy.")
         return 2
 
     # SSL certificate handling for HTTPS
@@ -2190,7 +2137,7 @@ def gui_start(
             if mkcert_result:
                 cert_path, key_path = mkcert_result
             else:
-                _eprint("ERROR: mkcert is required for HTTPS. Use --no-https to start an HTTP server explicitly.")
+                _eprint("ERROR: Provide a certificate and key or install mkcert for HTTPS.")
                 return 1
 
     # Check if port is already in use
@@ -2217,13 +2164,7 @@ def gui_start(
         cmd.extend(["--ssl-certfile", str(cert_path)])
 
     scheme = "https" if https else "http"
-    public_base_url = str(os.environ.get("PUBLIC_BASE_URL", "")).strip().rstrip("/")
-    if public_base_url:
-        redirect_uri = f"{public_base_url}/auth/callback"
-        https_enabled_for_cookies = public_base_url.lower().startswith("https://")
-    else:
-        redirect_uri = f"{scheme}://localhost:{port}/auth/callback"
-        https_enabled_for_cookies = https
+    redirect_uri = f"{public_base_url}/auth/callback" if public_base_url else f"https://localhost:{port}/auth/callback"
 
     _eprint(f"Starting local GUI server at {scheme}://{host}:{port}")
     _eprint(f"Using config: {ctx.config_path} (env: {ctx.env.env})")
@@ -2246,6 +2187,8 @@ def gui_start(
         "CognitoUserPoolId": "COGNITO_USER_POOL_ID",
         "CognitoAppClientId": "COGNITO_APP_CLIENT_ID",
         "CognitoDomain": "COGNITO_DOMAIN",
+        "CognitoIdentityProvider": "COGNITO_IDENTITY_PROVIDER",
+        "OAuthTransactionsTableName": "MARVAIN_OAUTH_TRANSACTIONS_TABLE",
         "AdminApiKeySecretArn": "ADMIN_SECRET_ARN",
         "OpenAISecretArn": "OPENAI_SECRET_ARN",
         "LiveKitSecretArn": "LIVEKIT_SECRET_ARN",
@@ -2253,6 +2196,7 @@ def gui_start(
         "TwilioSecretArn": "TWILIO_SECRET_ARN",
         "GitHubSecretArn": "GITHUB_SECRET_ARN",
         "LiveKitUrl": "LIVEKIT_URL",
+        "LiveKitAgentName": "LIVEKIT_AGENT_NAME",
         "HubWebSocketUrl": "WS_API_URL",
         "AuditBucketName": "AUDIT_BUCKET",
         "ArtifactBucketName": "ARTIFACT_BUCKET",
@@ -2271,6 +2215,7 @@ def gui_start(
         _eprint("ERROR: sam.parameter_overrides.AuthAllowedEmailDomains is required for human sign-in.")
         return 2
     env["AUTH_ALLOWED_EMAIL_DOMAINS"] = allowed_email_domains
+    env["MARVAIN_TAPDB_GRAPH_READER_SUBJECTS"] = str(sam_params.get("TapdbGraphReaderSubjects", ""))
     classifier_model = str(sam_params.get("PlannerModel") or "").strip()
     if not classifier_model:
         _eprint("ERROR: sam.parameter_overrides.PlannerModel is required for memory classification.")
@@ -2292,16 +2237,12 @@ def gui_start(
     env["MARVAIN_MEMORY_CLASSIFIER_PROVIDER"] = "openai"
     env["MARVAIN_MEMORY_CLASSIFIER_MODEL"] = classifier_model
 
-    # Fallback: read LiveKitUrl from sam.parameter_overrides if not in resources
-    # (This can be removed once the stack is redeployed with the LiveKitUrl output)
-    if "LIVEKIT_URL" not in env:
-        sam_params = ctx.cfg.get("envs", {}).get(ctx.env.env, {}).get("sam", {}).get("parameter_overrides", {})
-        lk_url = sam_params.get("LiveKitUrl", "")
-        if lk_url:
-            env["LIVEKIT_URL"] = str(lk_url)
-            _eprint("NOTE: Using LiveKitUrl from sam.parameter_overrides (redeploy stack for proper output)")
+    if not resources.get("LiveKitUrl") or not resources.get("LiveKitAgentName"):
+        _eprint("ERROR: LiveKitUrl and LiveKitAgentName are required in stack resources.")
+        return 2
 
-    # Set Cognito redirect URI dynamically based on http/https
+    # The external callback always uses HTTPS, including TLS-terminating reverse proxies.
+    env["STAGE"] = ctx.env.env
     env["COGNITO_REDIRECT_URI"] = redirect_uri
     env["COGNITO_REGION"] = ctx.env.aws_region
 
@@ -2311,23 +2252,17 @@ def gui_start(
     env["AWS_DEFAULT_REGION"] = ctx.env.aws_region
 
     try:
-        tapdb_config_path = _ensure_tapdb_runtime_config(ctx, resources=resources)
+        tapdb_config_path = _tapdb_runtime_config()
     except ConfigError as exc:
         _eprint(f"ERROR: {exc}")
         return 2
-    if tapdb_config_path:
-        env["MARVAIN_TAPDB_CONFIG_PATH"] = str(tapdb_config_path)
-        env["TAPDB_CONFIG_PATH"] = str(tapdb_config_path)
-        env["TAPDB_ENV"] = ctx.env.env
-        env["MERIDIAN_DOMAIN_CODE"] = "V"
-        env["TAPDB_OWNER_REPO"] = "marvain"
-        _eprint(f"TapDB config: {tapdb_config_path}")
+    env["MARVAIN_TAPDB_CONFIG_PATH"] = str(tapdb_config_path)
+    env["MARVAIN_TAPDB_CONFIG_SOURCE"] = "file"
+    _eprint(f"TapDB config: {tapdb_config_path}")
 
     # Local development settings
     env["ENVIRONMENT"] = "local"
     env["LOG_LEVEL"] = env.get("LOG_LEVEL", "INFO")
-    # Tell the app whether HTTPS is enabled (for SameSite cookie settings)
-    env["HTTPS_ENABLED"] = "true" if https_enabled_for_cookies else "false"
     # Browser WebSocket session tokens must be signed with the same secret the
     # deployed WebSocket Lambda verifies. The stack-provided SESSION_SECRET_ARN
     # is preferred; local-only SESSION_SECRET_KEY is allowed only when supplied
@@ -2381,7 +2316,7 @@ def gui_restart(
     port: int = GUI_DEFAULT_PORT,
     reload: bool = True,
     foreground: bool = False,
-    https: bool = False,
+    https: bool = True,
     cert: str | None = None,
     key: str | None = None,
 ) -> int:
@@ -2506,12 +2441,10 @@ def agent_start(
 
     # Get resources from marvain-config.yaml
     resources = ctx.cfg.get("envs", {}).get(ctx.env.env, {}).get("resources", {})
-    sam_params = ctx.cfg.get("envs", {}).get(ctx.env.env, {}).get("sam", {}).get("parameter_overrides", {})
-
-    # Get LiveKit URL
-    livekit_url = resources.get("LiveKitUrl") or sam_params.get("LiveKitUrl")
-    if not livekit_url:
-        _eprint("ERROR: LiveKitUrl not found in config resources or sam.parameter_overrides")
+    livekit_url = resources.get("LiveKitUrl")
+    livekit_agent = str(resources.get("LiveKitAgentName") or "").strip()
+    if not livekit_url or not livekit_agent:
+        _eprint("ERROR: LiveKitUrl and LiveKitAgentName are required in stack resources.")
         _eprint("Run 'marvain monitor outputs --write-config' to populate resources.")
         return 2
 
@@ -2569,6 +2502,7 @@ def agent_start(
     # Build environment
     env = os.environ.copy()
     env["LIVEKIT_URL"] = livekit_url
+    env["LIVEKIT_AGENT_NAME"] = livekit_agent
     env["LIVEKIT_API_KEY"] = livekit_api_key
     env["LIVEKIT_API_SECRET"] = livekit_api_secret
     env["OPENAI_API_KEY"] = openai_api_key
@@ -2895,10 +2829,11 @@ def _split_sql(sql_text: str) -> list[str]:
     return stmts
 
 
-def _db_outputs(ctx: Ctx, *, dry_run: bool) -> tuple[str, str, str]:
+def _db_outputs(ctx: Ctx, *, dry_run: bool, owner: bool = False) -> tuple[str, str, str]:
     outs = aws_stack_outputs(ctx, dry_run=dry_run)
     try:
-        return outs["DbClusterArn"], outs["DbSecretArn"], outs["DbName"]
+        credential = "MarvainAuroraSecretArn" if owner else "DbSecretArn"
+        return outs["DbClusterArn"], outs[credential], outs["DbName"]
     except KeyError as e:
         raise ConfigError(f"Missing required stack output: {e}. Did you deploy the stack?")
 
@@ -2915,11 +2850,11 @@ def init_db(ctx: Ctx, *, dry_run: bool, sql_file: str | None) -> int:
     statements = _split_sql(path.read_text(encoding="utf-8"))
 
     if dry_run:
-        _eprint(f"[dry-run] Would resolve DbClusterArn/DbSecretArn/DbName from stack outputs for {ctx.env.stack_name}")
+        _eprint(f"[dry-run] Would resolve DbClusterArn/MarvainAuroraSecretArn/DbName for {ctx.env.stack_name}")
         _eprint(f"[dry-run] Would initialize the database with {len(statements)} SQL statements from {path}")
         return 0
 
-    resource_arn, secret_arn, db_name = _db_outputs(ctx, dry_run=dry_run)
+    resource_arn, secret_arn, db_name = _db_outputs(ctx, dry_run=dry_run, owner=True)
 
     _eprint(f"Initializing the database with {len(statements)} SQL statements from {path}")
     for statement in statements:
@@ -2944,51 +2879,17 @@ def init_db(ctx: Ctx, *, dry_run: bool, sql_file: str | None) -> int:
 
 
 def init_tapdb(ctx: Ctx, *, dry_run: bool, overwrite: bool) -> int:
-    rc = _conda_preflight(enforce=not dry_run)
-    if rc != 0:
-        return rc
+    """Seed through TapDB's operator session. Runtime Lambdas have no DDL credentials."""
+    from agent_hub.semantic_tapdb import MARVAIN_TAPDB_TEMPLATE_DIR, seed_aurora_templates
 
-    if dry_run:
-        _eprint(f"[dry-run] Would invoke TapdbWriterFunctionName for stack {ctx.env.stack_name}")
-        _eprint(f"[dry-run] Would seed Marvain TapDB templates overwrite={overwrite}")
-        return 0
-
-    function_name = resolve_stack_output(ctx, key="TapdbWriterFunctionName", dry_run=False)
-    payload = json.dumps({"action": "seed_templates", "overwrite": bool(overwrite)})
-    with (
-        tempfile.NamedTemporaryFile(prefix="marvain-tapdb-payload-", suffix=".json") as payload_file,
-        tempfile.NamedTemporaryFile(prefix="marvain-tapdb-init-", suffix=".json") as out,
-    ):
-        payload_file.write(payload.encode("utf-8"))
-        payload_file.flush()
-        cmd = [
-            "aws",
-            "lambda",
-            "invoke",
-            *aws_cli_args(ctx.env),
-            "--function-name",
-            function_name,
-            "--payload",
-            f"fileb://{payload_file.name}",
-            out.name,
-        ]
-        rc = run_cmd(cmd, env=cmd_env(ctx.env), dry_run=False)
-        if rc != 0:
-            return rc
-        try:
-            data = json.loads(Path(out.name).read_text(encoding="utf-8") or "{}")
-        except Exception:
-            data = {}
-        if not data.get("ok"):
-            _eprint(f"TapDB template initialization failed: {data.get('error') or data}")
-            return 1
-        _eprint(
-            "TapDB templates initialized: "
-            f"loaded={data.get('templates_loaded')} inserted={data.get('inserted')} "
-            f"updated={data.get('updated')} skipped={data.get('skipped')}"
-        )
+    selected = os.environ.get("MARVAIN_TAPDB_OPERATOR_CONFIG_PATH", "").strip()
+    if not selected or not Path(selected).is_absolute():
+        raise ConfigError("Set MARVAIN_TAPDB_OPERATOR_CONFIG_PATH to the absolute native operator config path")
+    seed_aurora_templates(
+        config_path=Path(selected), template_dir=MARVAIN_TAPDB_TEMPLATE_DIR,
+        overwrite=overwrite, dry_run=dry_run,
+    )
     return 0
-
 
 def _rds_execute(
     ctx: Ctx,
@@ -4314,7 +4215,7 @@ def examples_create(
 
     _eprint("\n--- Next steps ---")
     _eprint("1. Start the agent worker:  marvain agent start")
-    _eprint("2. Open GUI:                marvain gui start --no-https")
+    _eprint("2. Open GUI:                marvain gui start")
     _eprint(f"3. Navigate to agent:       http://localhost:8084/agents/{agent_id}")
     _eprint(f"4. Test voice interaction:   http://localhost:8084/livekit-test?space_id={space_id}")
     if not membership_created:

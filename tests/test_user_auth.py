@@ -5,6 +5,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from daylily_auth_cognito.errors import InvalidCredentials
+from fakes.hub_auth import hub_config
+
 # Make the shared Lambda layer importable in local unit tests.
 _SHARED = Path(__file__).resolve().parents[1] / "layers" / "shared" / "python"
 if str(_SHARED) not in sys.path:
@@ -25,41 +28,48 @@ class _FakeDb:
         return [{"user_id": self.user_id}]
 
 
-class _FakeVerifier:
-    def __init__(self, claims):
-        self.claims = claims
-        self.last_access_token: str | None = None
-
-    def verify_token(self, access_token: str):
-        self.last_access_token = access_token
-        return self.claims
-
-
 class TestUserAuth(unittest.TestCase):
     def test_authenticate_user_access_token_uses_sub_and_email(self) -> None:
         fake_db = _FakeDb(user_id="u1")
-        fake_verifier = _FakeVerifier({"sub": "sub-123", "email": "me@example.com"})
-
-        with mock.patch("agent_hub.auth._cognito_token_verifier", return_value=fake_verifier):
+        verifier = mock.Mock()
+        verifier.verify_access.return_value.subject = "sub-123"
+        admin = mock.Mock()
+        admin.cognito.get_user.return_value = {
+            "UserAttributes": [
+                {"Name": "sub", "Value": "sub-123"},
+                {"Name": "email", "Value": "me@example.test"},
+                {"Name": "email_verified", "Value": "true"},
+            ]
+        }
+        with (
+            mock.patch("agent_hub.config.load_config", return_value=hub_config()),
+            mock.patch("agent_hub.cognito.token_verifier", return_value=verifier),
+            mock.patch("agent_hub.auth._cognito_admin_client", return_value=admin),
+        ):
             u = authenticate_user_access_token(fake_db, "atk")
 
         self.assertIsInstance(u, AuthenticatedUser)
         self.assertEqual(u.user_id, "u1")
         self.assertEqual(u.cognito_sub, "sub-123")
-        self.assertEqual(u.email, "me@example.com")
-        self.assertEqual(fake_verifier.last_access_token, "atk")
+        self.assertEqual(u.email, "me@example.test")
+        verifier.verify_access.assert_called_once_with(
+            "atk", required_scopes=frozenset({"aws.cognito.signin.user.admin"})
+        )
         self.assertIsNotNone(fake_db.last_sql)
         self.assertIn("INSERT INTO users", fake_db.last_sql or "")
         self.assertIn("ON CONFLICT", fake_db.last_sql or "")
         self.assertEqual((fake_db.last_params or {}).get("sub"), "sub-123")
-        self.assertEqual((fake_db.last_params or {}).get("email"), "me@example.com")
+        self.assertEqual((fake_db.last_params or {}).get("email"), "me@example.test")
 
     def test_authenticate_user_access_token_rejects_username_without_sub(self) -> None:
         fake_db = _FakeDb(user_id="u2")
-        fake_verifier = _FakeVerifier({"username": "userpool-username"})
-
-        with mock.patch("agent_hub.auth._cognito_token_verifier", return_value=fake_verifier):
-            with self.assertRaisesRegex(PermissionError, "missing sub"):
+        verifier = mock.Mock()
+        verifier.verify_access.side_effect = InvalidCredentials("Missing subject")
+        with (
+            mock.patch("agent_hub.config.load_config", return_value=hub_config()),
+            mock.patch("agent_hub.cognito.token_verifier", return_value=verifier),
+        ):
+            with self.assertRaisesRegex(PermissionError, "Invalid access token"):
                 authenticate_user_access_token(fake_db, "atk")
 
         self.assertIsNone(fake_db.last_sql)

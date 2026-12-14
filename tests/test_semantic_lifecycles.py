@@ -43,7 +43,7 @@ def test_memory_lifecycle_rejects_memory_without_source_event_evidence() -> None
     store = InMemoryTapdbSemanticStore()
     lifecycle = MarvainSemanticLifecycle(store)
     evidence = store.create_object(
-        template_code="MVN/event/transcript/1.0/",
+        template_code="marvain/event/transcript/1.0/",
         name="bad-evidence",
         lifecycle_state="recorded",
         properties={},

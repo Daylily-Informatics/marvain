@@ -5,11 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from agent_hub.semantic_tapdb import write_hosted_tapdb_runtime_config
 from mangum import Mangum
-
-write_hosted_tapdb_runtime_config()
-
 from app import app
 
 _stage = os.environ.get("STAGE", "").strip().strip("/")

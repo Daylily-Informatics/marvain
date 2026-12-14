@@ -644,7 +644,7 @@ def round5_hard_gate_issues(root: Path = ROOT) -> list[str]:
         "TemplateManager",
         "InstanceFactory",
         "find_object_by_euid",
-        "build_graph_payload",
+        "build_graph_v2_payload",
     ):
         if token not in semantic_tapdb:
             issues.append(f"semantic_tapdb.py: missing approved TapDB/Bloom boundary token {token!r}")

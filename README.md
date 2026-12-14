@@ -18,6 +18,56 @@ Realtime media plane:
 
 - Designed to pair with **LiveKit** (Cloud first or self-host later). The Hub provides the sideband control channel and persistent state.
 
+## Marvain 4.1 deployment
+
+The CLI uses `cli-core-yo==3.0.3`. The Hub uses FastAPI, Jinja2 and
+`daylily-auth-cognito[web,cli]==4.0.0` with Marvain's own Cognito pool,
+Hosted UI and Google identity provider. LSMC Login and Login GUI 4.5.18 are
+separate services. Marvain has no broker dependency.
+
+Start browser sign-in at the stack's `CognitoLoginUrl`. The Hub prepares
+one-use PKCE transactions in the stack's DynamoDB table, with a ten-minute
+expiry. Use HTTPS for callbacks and sign out. After upgrading, sign in
+again and start any pending identity checks with the new credential.
+See the [authorization and recognition API](docs/authorization.md) for
+the bearer, session, WebSocket and consent contracts.
+
+The Hub and responder must deploy together. Both use the stack's
+`LiveKitAgentName` as `LIVEKIT_AGENT_NAME`. A persona name is not a
+dispatch address. Operator command `marvain deployment room-dispatches
+--room "$ROOM"` calls LiveKit's dispatch API for that exact room and
+reports job status and worker IDs without message or media content.
+
+### Database identities
+
+Marvain uses `daylily-tapdb==15.0.2` with the `gui` extra for the Hub.
+Keep the existing Aurora cluster and pool when upgrading. Review
+[TapDB 15 adoption](https://github.com/Daylily-Informatics/daylily-tapdb/blob/15.0.2/docs/upgrading-to-15.md)
+with the database owner first. Resolve outstanding writes using the old
+template coordinates and preserve the original history when establishing
+the new `marvain` categories, `MVN` issuance and typed external identifiers.
+Fresh schema initialization is for empty databases only.
+
+| Stack input or output | Purpose |
+| --- | --- |
+| `MarvainAuroraSecretArn` output | Owner operations on the builder. No Lambda receives the owner credential. |
+| `OperationalDbSecretArn` input | RDS Data API credential for Marvain-owned operational tables. The `DbSecretArn` output exposes this reference. |
+| `TapdbRuntimeSecretArn` and `TapdbRuntimeUsername` inputs | Separate constrained TapDB principal bound to `/tmp/marvain-tapdb.json` for Hub and writer. Grant SELECT on `sessions` and SELECT and UPDATE on `semantic_sync_status`. |
+
+When Dot event delivery is enabled, its writer also needs SELECT, INSERT and
+UPDATE on `dot_event_subscriptions` and `dot_event_deliveries`. Provision
+the enabled Dot service's own tenant-bound runtime principal separately.
+
+For the Ohio production stack, select the personal PlatformPowerUser SSO
+profile explicitly. Use the designated EC2 builder's instance role for
+image publication. When assigning an approved CloudFormation service
+role, pass `marvain deploy --execution-role-arn "$ROLE_ARN"`. The caller
+needs permission to pass it. Before database setup the operator can run
+`marvain deployment update-bootstrap-access --runtime-secret-arn "$RUNTIME_SECRET_ARN" --execution-role-arn "$ROLE_ARN"`
+against the recorded bootstrap stack, preserving its existing networking
+parameters. Submission starts an update. Use `marvain deployment bootstrap-network-status`
+for CloudFormation's disposition before starting owner operations.
+
 ## Implementation Status
 
 Current implementation status is generated from repository checks in
@@ -39,6 +89,45 @@ WebSocket entrypoints are covered separately:
 
 These are route-entry smoke/contract tests, not full behavioral proofs for every endpoint.
 
+### TapDB graph API
+
+Marvain mounts TapDB’s native DAG v2 routes directly on the Hub API. Use a Marvain
+Cognito access token in the `Authorization: Bearer` header. A signed-in browser
+can use its authenticated session. The API does not require opening the GUI.
+
+The API and mounted read-only GUI both require a deployment-wide graph grant.
+Set the SAM parameter `TapdbGraphReaderSubjects` to the comma-separated
+verified Cognito subjects approved to read across all agents in this pool.
+The empty value grants nobody access. Local GUI startup uses that same parameter.
+Standalone API processes read `MARVAIN_TAPDB_GRAPH_READER_SUBJECTS`.
+Email-domain admission and agent membership confer no graph permission.
+
+| GET route | Purpose |
+| --- | --- |
+| `/api/dag/manifest` | Discover the advertised contract and query limits. |
+| `/api/dag/v2/search?q=...` | Search visible records. |
+| `/api/dag/v2/object/{euid}` | Retrieve an exact persisted object. |
+| `/api/dag/v2/data?start_euid=...&depth=1` | Follow visible lineage from a returned identifier. |
+
+TapDB 15 binds each runtime login to its resolved configuration path. Hosted Hub
+and writer processes share a runtime login. Dot requires a separate login whose
+tenant scope includes its configured agent UUID. The operator owns schema changes
+and template seeding. An existing pre-11 database requires TapDB’s reviewed
+integrity adoption before schema apply. Existing template coordinates and external
+identifiers require an explicit data cutover before running the updated service.
+
+For local API startup set `MARVAIN_TAPDB_CONFIG_SOURCE=file` and
+`MARVAIN_TAPDB_CONFIG_PATH` to the absolute file bound to a local runtime
+principal. Keep operator credentials out of the runtime config.
+The former `initialize-prefixes` command has been retired. TapDB owns
+issuer registration during fresh schema application. On existing databases
+use its [preserved migration procedure](https://github.com/Daylily-Informatics/daylily-tapdb/blob/15.0.2/docs/operator-migrations.md)
+with the original issuance profile and a reviewed runtime binding.
+`marvain init tapdb` uses `MARVAIN_TAPDB_OPERATOR_CONFIG_PATH` on the
+operator host. The hosted builder command `marvain deployment initialize-canonical`
+accepts `--stage schema` or `--stage seed`. For Dot’s dedicated principal,
+pass `--dot-tenant-id` with its binding’s exact agent UUID.
+
 ## Repo layout
 
 - `template.yaml` — SAM/CloudFormation stack (Hub REST API, WebSocket API, Aurora Postgres Serverless v2 + Data API, SQS, S3, IAM)
@@ -53,7 +142,7 @@ These are route-entry smoke/contract tests, not full behavioral proofs for every
 
 ## Environment (Conda; primary)
 
-This repo uses a **Conda** env named `marvain` (Python **3.11**, matching the Lambda runtime in `template.yaml`).
+This repo uses a **Conda** env named `marvain` (Python **3.12**, matching the Lambda runtime).
 
 ```bash
 source ./activate
@@ -62,7 +151,10 @@ marvain doctor
 
 The activation script creates the `marvain` Conda environment from `environment.yaml` when it is missing and installs this checkout in editable mode.
 
-## Delete everything (reset) before reinstall/redeploy
+## Destructive reset for disposable installations only
+
+Skip this section on upgrades. Destroying the production stack can remove
+the database, Cognito identities and credentials.
 
 If you want a true “start over”, follow `QUICKSTART.md` (full workflow). The commands below are the same idea, but inlined here for convenience.
 
@@ -239,7 +331,7 @@ marvain gui start
 marvain gui
 ```
 
-Visit `http://localhost:8084/` — you'll be redirected to Cognito for login.
+Visit [https://localhost:8084/](https://localhost:8084/) to sign in through Marvain's Hosted UI.
 
 #### GUI Lifecycle Commands
 

@@ -92,10 +92,6 @@ def _load_api_module() -> ModuleType:
     os.environ.setdefault("DB_SECRET_ARN", "arn:aws:secretsmanager:us-west-2:123:secret:route-behavior")
     os.environ.setdefault("DB_NAME", "route_behavior")
     os.environ.setdefault("STAGE", "test")
-    os.environ.setdefault("SESSION_SECRET_KEY", "route-behavior-session-secret")
-    os.environ.setdefault("COGNITO_DOMAIN", "auth.route-behavior.test")
-    os.environ.setdefault("COGNITO_APP_CLIENT_ID", "route-behavior-client")
-    os.environ.setdefault("COGNITO_REDIRECT_URI", "http://testserver/auth/callback")
     os.environ.setdefault("OPENAI_EMBED_MODEL", "route-behavior-embedding-model")
     spec = importlib.util.spec_from_file_location(
         "hub_api_api_app_for_route_behavior",
@@ -104,7 +100,9 @@ def _load_api_module() -> ModuleType:
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(module)
     _cached_module = module
     return module

@@ -1,10 +1,9 @@
-"""Authenticated browser capture, reviewed enrollment and scoped identity corroboration."""
+"""Authenticated API capture, reviewed enrollment and scoped identity corroboration."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-import secrets
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
@@ -25,12 +24,6 @@ def _uuid(value):
         return str(UUID(str(value)))
     except (ValueError, TypeError) as exc:
         raise HTTPException(400, "A valid UUID is required") from exc
-
-
-def _browser_session(request):
-    if "recognition_session" not in request.session:
-        request.session["recognition_session"] = secrets.token_urlsafe(32)
-    return hashlib.sha256(request.session["recognition_session"].encode()).hexdigest()
 
 
 def require_admin(db, user, agent_id):
@@ -99,7 +92,7 @@ def create_check(db, *, request, user, agent_id, space_id, purpose, target_id, m
         VALUES (:id::uuid,:agent::uuid,:space::uuid,:user::uuid,:subject,:browser,:person::uuid,:purpose,
                 :target::uuid,:modalities::jsonb,now()+interval '5 minutes')""",
         {"id": check,"agent": agent_id,"space": space_id,"user": user.user_id,"subject": user.cognito_sub,
-         "browser": _browser_session(request),"person": people[0]["person_id"],"purpose": purpose,
+         "browser": request.state.identity_check_binding,"person": people[0]["person_id"],"purpose": purpose,
          "target": target_id,"modalities": json.dumps(modalities)})
     return {"check_id": check, "status": "capture_required", "modalities": modalities, "expires_in_seconds": 300}
 
@@ -110,24 +103,22 @@ def _load_check(db, *, request, user, check_id, transaction_id=None):
         FROM identity_checks WHERE check_id=:id::uuid AND user_id=:user::uuid
           AND auth_subject=:subject AND browser_session=:browser AND expires_at>now()
           AND consumed_at IS NULL FOR UPDATE""",
-        {"id": _uuid(check_id),"user": user.user_id,"subject": user.cognito_sub,"browser": _browser_session(request)},
+        {"id": _uuid(check_id),"user": user.user_id,"subject": user.cognito_sub,"browser": request.state.identity_check_binding},
         transaction_id=transaction_id)
     if len(rows)!=1:
         raise HTTPException(409, "Identity check is absent, expired, consumed, or belongs to another sign-in")
     return rows[0]
 
 
-async def capture(db, *, request, user, cfg, s3, sqs):
-    form = await request.form()
-    agent, space = _uuid(form.get("agent_id")), _uuid(form.get("space_id"))
+async def capture(
+    db, *, request, user, cfg, s3, sqs, agent_id, space_id, modality, file, person_id, check_id, session_id
+):
+    agent, space = _uuid(agent_id), _uuid(space_id)
     require_admin(db, user, agent)
     route, binding = browser_route(user=user, agent_id=agent, space_id=space)
-    modality = str(form.get("modality") or "")
     if modality not in {"voice","face"}:
         raise HTTPException(400, "modality must be voice or face")
-    person = str(form.get("person_id") or "")
-    check_id = str(form.get("check_id") or "")
-    session_id = str(form.get("session_id") or "")
+    person = person_id
     if sum(bool(value) for value in (person, check_id, session_id)) != 1:
         raise HTTPException(400, "Select an enrollment person, an identity check, or a live session")
     session_links = ()
@@ -153,7 +144,6 @@ async def capture(db, *, request, user, cfg, s3, sqs):
     if person:
         person = _uuid(person)
         require_consent(db, agent_id=agent, person_id=person, modality=modality)
-    file = form.get("file")
     content_type = str(getattr(file, "content_type", ""))
     if file is None or (modality=="face" and content_type not in {"image/jpeg","image/png"}) or (
         modality=="voice" and not content_type.startswith("audio/")):

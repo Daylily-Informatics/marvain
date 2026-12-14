@@ -41,14 +41,14 @@ def _load_api_module():
     os.environ.setdefault("DB_SECRET_ARN", "arn:aws:secretsmanager:us-east-1:123:secret:test")
     os.environ.setdefault("DB_NAME", "test")
     os.environ.setdefault("ENVIRONMENT", "test")
-    os.environ.setdefault("HTTPS_ENABLED", "false")
-    os.environ.setdefault("SESSION_SECRET_KEY", "artifact-api-test-secret")
     path = HUB_API_DIR / "api_app.py"
     spec = importlib.util.spec_from_file_location("hub_api_artifact_tests", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(module)
     return module
 

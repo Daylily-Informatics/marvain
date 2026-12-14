@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agent_hub.semantic_tapdb import TEMPLATE_CODES, validate_marvain_template_pack
+from agent_hub.semantic_tapdb import MARVAIN_TAPDB_ISSUANCE_PROFILE, TEMPLATE_CODES, validate_marvain_template_pack
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,6 +39,7 @@ def test_marvain_tapdb_registry_is_accepted_by_tapdb_governance() -> None:
     ctx = GovernanceContext.load(
         domain_code="V",
         owner_repo_name="marvain",
+        issuance_profile=MARVAIN_TAPDB_ISSUANCE_PROFILE,
         domain_registry_path=REPO_ROOT / "tapdb_templates/domain_code_registry.json",
         prefix_ownership_registry_path=REPO_ROOT / "tapdb_templates/prefix_ownership_registry.json",
     )
@@ -74,4 +75,4 @@ def test_marvain_template_codes_cover_required_semantic_objects() -> None:
     }
 
     assert required <= set(TEMPLATE_CODES)
-    assert all(code.startswith("MVN/") and code.endswith("/") for code in TEMPLATE_CODES.values())
+    assert all(code.startswith("marvain/") and code.endswith("/") for code in TEMPLATE_CODES.values())

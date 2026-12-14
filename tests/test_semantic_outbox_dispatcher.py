@@ -51,7 +51,7 @@ def _payload() -> dict[str, Any]:
         "lifecycle_state": "embedded",
         "name": f"recognition-observation:{OUTBOX_ID}",
         "properties": {"agent_id": AGENT_ID, "modality": "voice"},
-        "template_code": "MVN/recognition/observation/1.0/",
+        "template_code": "marvain/recognition/observation/1.0/",
     }
 
 
@@ -165,7 +165,7 @@ def test_dispatcher_is_wired_to_the_deployed_tapdb_queue_with_explicit_failure_c
     assert properties["Layers"] == ["SharedLayer"]
     assert properties["Environment"]["Variables"] == {
         "DB_RESOURCE_ARN": "AuroraCluster.DBClusterArn",
-        "DB_SECRET_ARN": "DbCredentialsSecret",
+        "DB_SECRET_ARN": "OperationalDbSecretArn",
         "DB_NAME": "DbName",
         "TAPDB_WRITER_QUEUE_URL": "TapdbWriterQueue",
         "SEMANTIC_OUTBOX_DISPATCHER_ID": "${AWS::StackName}-semantic-outbox-dispatcher",
@@ -190,7 +190,7 @@ def test_dispatcher_is_wired_to_the_deployed_tapdb_queue_with_explicit_failure_c
         {
             "Effect": "Allow",
             "Action": ["secretsmanager:GetSecretValue"],
-            "Resource": ["DbCredentialsSecret"],
+            "Resource": ["OperationalDbSecretArn"],
         },
         {
             "Effect": "Allow",

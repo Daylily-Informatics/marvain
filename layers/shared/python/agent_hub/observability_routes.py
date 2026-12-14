@@ -59,31 +59,19 @@ def _projection(status: str, *, detail: str) -> dict[str, Any]:
 def _graph_endpoints(app: FastAPI) -> list[dict[str, str]]:
     route_paths = {str(getattr(route, "path", "") or "") for route in app.routes}
     endpoints: list[dict[str, str]] = []
-    if "/api/dag/{path:path}" in route_paths:
+    mount = getattr(app.state, "tapdb_dag_v2_mount", None)
+    if mount is not None and mount.mounted:
+        auth = "graph_reader_cognito_bearer_or_browser_session"
+        endpoints.append({"path": "/api/dag/manifest", "auth": auth, "kind": "dag_manifest"})
         endpoints.extend(
-            [
-                {
-                    "path": "/api/dag/data",
-                    "auth": "browser_session",
-                    "kind": "graph_data",
-                    "start_param": "start_euid",
-                    "depth_param": "depth",
-                    "format": "dag:v1",
-                },
-                {
-                    "path": "/api/dag/object/{euid}",
-                    "auth": "browser_session",
-                    "kind": "graph_object",
-                    "euid_param": "euid",
-                    "format": "tapdb-object:v1",
-                },
-            ]
+            {**item, "auth": auth, "format": mount.manifest.contract}
+            for item in mount.manifest.endpoints
         )
     if "/tapdb" in route_paths:
         endpoints.append(
             {
                 "path": "/tapdb/graph",
-                "auth": "browser_session",
+                "auth": "graph_reader_browser_session",
                 "kind": "graph_ui",
                 "start_param": "start_euid",
                 "format": "html",
@@ -118,7 +106,7 @@ def _route_items(app: FastAPI, registry: RuntimeMeasurementRegistry) -> list[dic
         if not methods:
             continue
         manifest_item = manifest_by_path.get(path)
-        if manifest_item is not None and manifest_item["kind"].startswith("graph_"):
+        if manifest_item is not None and manifest_item["kind"].startswith(("graph_", "dag_")):
             family = "tapdb_graph"
         elif manifest_item is not None:
             family = "observability"
@@ -154,7 +142,7 @@ def _route_items(app: FastAPI, registry: RuntimeMeasurementRegistry) -> list[dic
                 "status": "unmeasured",
                 "kind": endpoint["kind"],
                 "auth": endpoint["auth"],
-                "family": "tapdb_graph" if endpoint["kind"].startswith("graph_") else "observability",
+                "family": "tapdb_graph" if endpoint["kind"].startswith(("graph_", "dag_")) else "observability",
                 "request_count": None,
                 "status_class_counts": None,
                 "p50_ms": None,

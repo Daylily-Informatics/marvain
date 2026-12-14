@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from uuid import UUID
 
 from click import ClickException
 from typer import Option
@@ -23,7 +24,7 @@ def serve_cmd(
     from agent_hub.dot_bridge.service import DotBinding, DotBridge, DotScene
     from agent_hub.secrets import get_secret_json
     from agent_hub.semantic_lifecycle import MarvainSemanticLifecycle
-    from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore, TEMPLATE_CODES
+    from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore, TEMPLATE_CODES, write_hosted_tapdb_runtime_config
 
     if (binding_file is None) == (binding_secret_arn is None):
         raise ClickException("Select exactly one of --binding-file and --binding-secret-arn")
@@ -41,7 +42,9 @@ def serve_cmd(
         if resource_uri is not None and oauth.resource_uri != resource_uri:
             raise ValueError("The configured OAuth resource URI must match the deployed MCP resource URI")
         selected = raw["binding"]
-        store = DaylilyTapdbSemanticStore.from_environment()
+        if binding_secret_arn is not None:
+            write_hosted_tapdb_runtime_config(dot_tenant_id=UUID(selected["agent_id"]))
+        store = DaylilyTapdbSemanticStore.from_environment(service="marvain.dot")
         with store.read_view() as view:
             actor = view.get_object(selected["actor_euid"])
             principal = view.get_object(selected["principal_euid"])

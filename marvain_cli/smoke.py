@@ -573,9 +573,7 @@ def _context_value(name: str) -> str | None:
 def _load_smoke_ctx(*, stack: str | None):
     try:
         return load_ctx(
-            config_override=str(get_context().config_path)
-            if get_context().config_path
-            else _context_value("config_path"),
+            config_override=_context_value("config_path"),
             env=_context_value("env"),
             profile=_context_value("profile"),
             region=_context_value("region"),

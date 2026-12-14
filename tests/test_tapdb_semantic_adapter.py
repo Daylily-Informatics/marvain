@@ -4,10 +4,9 @@ import sys
 import types
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore
+from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore, seed_aurora_templates
 
 
 class FakeColumn:
@@ -45,7 +44,7 @@ class FakeInstance:
         *,
         euid: str,
         name: str,
-        category: str = "MVN",
+        category: str = "marvain",
         type_name: str = "agent",
         subtype: str = "companion",
         version: str = "1.0",
@@ -183,26 +182,23 @@ def fake_tapdb_modules(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
         instance = session.instances_by_euid.get(euid)
         return instance, "instance" if instance is not None else None
 
-    def build_graph_payload(obj: FakeInstance, *, record_type: str, service_name: str, depth: int) -> dict[str, object]:
-        graph_calls.append(
-            {
-                "euid": obj.euid,
-                "record_type": record_type,
-                "service_name": service_name,
-                "depth": depth,
-            }
-        )
-        return {"schema": "dag:v1", "nodes": [{"id": obj.euid}], "edges": []}
+    def build_graph_v2_payload(obj: FakeInstance, *, record_type: str, service_id: str, depth: int,
+                               max_nodes: int, lineage_reader: object, tenant_scope: object) -> dict[str, object]:
+        graph_calls.append({"euid": obj.euid, "record_type": record_type, "service_id": service_id, "depth": depth})
+        return {"contract": "dag:v2", "nodes": [{"id": obj.euid}], "edges": []}
 
-    def load_template_configs(template_dir: Path) -> list[dict[str, str]]:
-        return [{"template_dir": str(template_dir)}]
+    def seed_templates(**kwargs: object) -> None:
+        seed_calls.append(kwargs)
 
-    def find_tapdb_core_config_dir() -> Path:
-        return Path("/tapdb/core")
-
-    def seed_templates(session: FakeSession, templates: list[dict[str, str]], **kwargs: object) -> SimpleNamespace:
-        seed_calls.append({"templates": templates, **kwargs})
-        return SimpleNamespace(templates_loaded=1, inserted=1, updated=2, skipped=3, prefixes_ensured=4)
+    def get_db_config(*, config_path: Path) -> dict[str, object]:
+        return {
+            "config_path": str(config_path), "engine_type": "aurora", "user": "marvain_test",
+            "host": "example.test", "port": 5432, "database": "tapdb", "secret_arn": "test-secret",
+            "password": "", "region": "us-east-2", "iam_auth": "false", "aws_profile": "",
+            "sslrootcert": "/certs/ca.pem", "domain_code": "V", "owner_repo_name": "marvain",
+            "schema_name": "public", "tenant_id": "", "additional_tenant_ids": [], "allow_global_claims": True,
+            "issuance_profile": {"version": 1, "mode": "canonical"},
+        }
 
     modules = {
         "daylily_tapdb.connection": types.SimpleNamespace(TAPDBConnection=FakeConnection),
@@ -210,12 +206,11 @@ def fake_tapdb_modules(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
         "daylily_tapdb.templates.manager": types.SimpleNamespace(TemplateManager=FakeTemplateManager),
         "daylily_tapdb.models.instance": types.SimpleNamespace(generic_instance=FakeGenericInstance),
         "daylily_tapdb.services.object_lookup": types.SimpleNamespace(find_object_by_euid=find_object_by_euid),
-        "daylily_tapdb.services.graph_payloads": types.SimpleNamespace(build_graph_payload=build_graph_payload),
-        "daylily_tapdb.templates.loader": types.SimpleNamespace(
-            find_tapdb_core_config_dir=find_tapdb_core_config_dir,
-            load_template_configs=load_template_configs,
-            seed_templates=seed_templates,
+        "daylily_tapdb.services.graph_payloads": types.SimpleNamespace(
+            build_graph_v2_payload=build_graph_v2_payload, GraphLineageReader=lambda session: session,
         ),
+        "daylily_tapdb.cli.db_config": types.SimpleNamespace(get_db_config=get_db_config),
+        "daylily_tapdb.cli.db": types.SimpleNamespace(seed_templates=seed_templates),
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -226,21 +221,17 @@ def test_daylily_tapdb_store_uses_factory_lookup_query_seed_and_graph_patterns(
     fake_tapdb_modules: dict[str, object],
 ) -> None:
     store = DaylilyTapdbSemanticStore(
-        db_url="postgresql+psycopg2://user:pass@example.test/tapdb",
-        domain_code="V",
-        owner_repo_name="marvain",
-        template_dir=Path("/templates"),
+        config_path=Path("/runtime.json"), service="marvain.tapdb_writer", operation_id="test-graph",
     )
-
-    seed_result = store.seed_templates(overwrite=True)
+    seed_aurora_templates(config_path=Path("/operator.json"), template_dir=Path("/templates"), overwrite=True)
     agent = store.create_object(
-        template_code="MVN/agent/companion/1.0/",
+        template_code="marvain/agent/companion/1.0/",
         name="agent-one",
         properties={"agent_id": "agent-1"},
         lifecycle_state="active",
     )
     memory = store.create_object(
-        template_code="MVN/memory/committed/1.0/",
+        template_code="marvain/memory/committed/1.0/",
         name="memory-one",
         properties={"memory_id": "memory-1"},
         lifecycle_state="committed",
@@ -252,35 +243,36 @@ def test_daylily_tapdb_store_uses_factory_lookup_query_seed_and_graph_patterns(
     )
     lookup = store.get_object(agent.semantic_id)
     query_results = store.query_objects(
-        template_code="MVN/agent/companion/1.0/",
+        template_code="marvain/agent/companion/1.0/",
         name_like="agent",
         euid_like="EUID",
         limit=999,
     )
     graph = store.graph_for(agent.semantic_id, max_depth=2)
 
-    assert seed_result.inserted == 1
-    assert fake_tapdb_modules["seed_calls"]
-    assert agent.template_code == "MVN/agent/companion/1.0/"
+    assert fake_tapdb_modules["seed_calls"] == [
+        {"config_path": Path("/templates"), "skip_existing": False, "dry_run": False}
+    ]
+    assert agent.template_code == "marvain/agent/companion/1.0/"
     assert agent.lifecycle_state == "active"
-    assert memory.template_code == "MVN/memory/committed/1.0/"
+    assert memory.template_code == "marvain/memory/committed/1.0/"
     assert edge.relationship_type == "REMEMBERS"
     assert lookup == agent
     assert query_results
-    assert graph["schema"] == "dag:v1"
+    assert graph["contract"] == "dag:v2"
 
     connection = FakeConnection.last
     factory = FakeFactory.last
     assert connection is not None
     assert factory is not None
     assert connection.kwargs["app_username"] == "marvain.tapdb_writer"
-    assert connection.commits == [True, True, True, True, False, False, False]
+    assert connection.commits == [True, True, True, False, False, False]
     assert factory.created[0]["create_children"] is False
     assert factory.linked == [
         {"parent": agent.semantic_id, "child": memory.semantic_id, "relationship_type": "REMEMBERS"}
     ]
     assert ("eq", "domain_code", "V") in connection.session.query_filters
-    assert ("eq", "category", "MVN") in connection.session.query_filters
+    assert ("eq", "category", "marvain") in connection.session.query_filters
     assert ("eq", "type", "agent") in connection.session.query_filters
     assert ("eq", "subtype", "companion") in connection.session.query_filters
     assert ("eq", "version", "1.0") in connection.session.query_filters
@@ -288,12 +280,12 @@ def test_daylily_tapdb_store_uses_factory_lookup_query_seed_and_graph_patterns(
     assert ("ilike", "euid", "%EUID%") in connection.session.query_filters
     assert ("limit", 200) in connection.session.query_filters
     assert fake_tapdb_modules["graph_calls"] == [
-        {"euid": agent.semantic_id, "record_type": "instance", "service_name": "marvain", "depth": 2}
+        {"euid": agent.semantic_id, "record_type": "instance", "service_id": "marvain", "depth": 2}
     ]
 
 
 def test_daylily_tapdb_store_rejects_invalid_template_code(fake_tapdb_modules: dict[str, object]) -> None:
-    store = DaylilyTapdbSemanticStore(db_url="postgresql+psycopg2://user:pass@example.test/tapdb")
+    store = DaylilyTapdbSemanticStore(config_path=Path("/runtime.json"), service="marvain.hub", operation_id="test-read")
 
     with pytest.raises(ValueError, match="template_code"):
-        store.query_objects(template_code="MVN/agent")
+        store.query_objects(template_code="marvain/agent")

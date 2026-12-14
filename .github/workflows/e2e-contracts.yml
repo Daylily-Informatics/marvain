@@ -89,7 +89,9 @@ jobs:
             httpx \
             python-multipart \
             python-dateutil \
-            daylily-auth-cognito==2.1.5 \
+            'cli-core-yo==3.0.3' \
+            'daylily-auth-cognito[web,cli]==4.0.0' \
+            'daylily-tapdb[gui]==15.0.2' \
             python-jose[cryptography] \
             jsonschema \
             itsdangerous \

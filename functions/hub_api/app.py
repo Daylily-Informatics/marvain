@@ -19,6 +19,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from agent_hub.action_service import (
     ActionServiceError,
@@ -37,12 +38,7 @@ from agent_hub.auth import (
     lookup_cognito_user_by_email,
 )
 from agent_hub.broadcast import broadcast_event
-from agent_hub.cognito import (
-    CognitoAuthError,
-    CognitoUserInfo,  # noqa: F401 — used via module attr in tests
-    build_logout_url,
-    get_user_info_from_tokens,
-)
+from agent_hub.browser_session_auth import MarvainBrowser
 from agent_hub.livekit_tokens import mint_livekit_join_token  # noqa: F401 — used via module attr in tests
 from agent_hub.memberships import (
     SpaceInfo,  # noqa: F401 — used via module attr in tests
@@ -85,20 +81,11 @@ from api_app import (
 )
 from api_app import (
     get_user as canonical_get_user,
-    get_browser_user,
+    require_graph_reader,
 )
-from daylily_auth_cognito.browser.session import (
-    CONFIG_STATE_KEY,
-    CognitoWebAuthError,
-    CognitoWebSessionConfig,
-    SessionPrincipal,
-    clear_session_principal,
-    complete_cognito_callback,
-    start_cognito_login,
-)
-from daylily_tapdb.web import TapdbHostBridge, TapdbHostNavLink, create_tapdb_dag_router, create_tapdb_web_app
-from fastapi import FastAPI as _FastAPI
-from fastapi import HTTPException, Request
+from daylily_auth_cognito.errors import AccessDenied, InvalidCredentials, Unavailable
+from daylily_tapdb.web import TapdbHostBridge, TapdbHostNavLink, create_tapdb_gui_app
+from fastapi import Depends, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -270,7 +257,6 @@ class MarvainTapdbConfigError(RuntimeError):
 
 
 _tapdb_web_asgi_app: Any | None = None
-_tapdb_dag_asgi_app: Any | None = None
 _TAPDB_MOUNT_PATH = "/tapdb"
 
 
@@ -294,10 +280,10 @@ def _tapdb_child_scope(scope: dict[str, Any], user: AuthenticatedUser) -> dict[s
 
 
 def _resolve_tapdb_runtime_config() -> TapdbRuntimeConfig:
-    config_path = str(os.getenv("MARVAIN_TAPDB_CONFIG_PATH") or os.getenv("TAPDB_CONFIG_PATH") or "").strip()
+    config_path = os.getenv("MARVAIN_TAPDB_CONFIG_PATH", "").strip()
     if not config_path:
         raise MarvainTapdbConfigError(
-            "TapDB runtime is not configured. Set TAPDB_CONFIG_PATH or MARVAIN_TAPDB_CONFIG_PATH."
+            "TapDB runtime is not configured. Set MARVAIN_TAPDB_CONFIG_PATH."
         )
 
     resolved = Path(config_path).expanduser().resolve()
@@ -310,10 +296,13 @@ def _resolve_tapdb_runtime_config() -> TapdbRuntimeConfig:
 def _tapdb_user_payload(user: AuthenticatedUser) -> dict[str, Any]:
     return {
         "uid": str(user.user_id),
-        "username": str(user.email),
-        "email": str(user.email),
-        "display_name": str(user.email),
-        "role": "admin",
+        "username": user.cognito_sub,
+        "email": user.email,
+        "display_name": user.email,
+        "role": "user",
+        "actor_kind": "human",
+        "actor_issuer": get_config().cognito_issuer,
+        "actor_subject": str(user.cognito_sub),
         "is_active": True,
     }
 
@@ -330,7 +319,7 @@ def _tapdb_host_user(request: Request) -> dict[str, Any] | None:
 
 
 def _tapdb_host_bridge() -> TapdbHostBridge:
-    base_url = app.state.__dict__[CONFIG_STATE_KEY].effective_public_base_url
+    base_url = app.state.marvain_browser.public_base_url
     return TapdbHostBridge(
         auth_mode="host_session",
         service_name="marvain",
@@ -340,6 +329,7 @@ def _tapdb_host_bridge() -> TapdbHostBridge:
         home_url=f"{base_url}/",
         login_url=f"{base_url}/login",
         logout_url=f"{base_url}/logout",
+        change_password_url=None,
         resolve_user=_tapdb_host_user,
         nav_links=(TapdbHostNavLink(label="Marvain", href=f"{base_url}/"),),
     )
@@ -347,7 +337,7 @@ def _tapdb_host_bridge() -> TapdbHostBridge:
 
 def _build_tapdb_web_asgi_app() -> Any:
     cfg = _resolve_tapdb_runtime_config()
-    return create_tapdb_web_app(
+    return create_tapdb_gui_app(
         config_path=cfg.config_path,
         host_bridge=_tapdb_host_bridge(),
     )
@@ -358,24 +348,6 @@ def _get_tapdb_web_asgi_app() -> Any:
     if _tapdb_web_asgi_app is None:
         _tapdb_web_asgi_app = _build_tapdb_web_asgi_app()
     return _tapdb_web_asgi_app
-
-
-def _build_tapdb_dag_asgi_app() -> _FastAPI:
-    cfg = _resolve_tapdb_runtime_config()
-    dag_app = _FastAPI()
-    router = create_tapdb_dag_router(
-        config_path=cfg.config_path,
-        service_name="marvain",
-    )
-    dag_app.include_router(router)
-    return dag_app
-
-
-def _get_tapdb_dag_asgi_app() -> Any:
-    global _tapdb_dag_asgi_app
-    if _tapdb_dag_asgi_app is None:
-        _tapdb_dag_asgi_app = _build_tapdb_dag_asgi_app()
-    return _tapdb_dag_asgi_app
 
 
 def _tapdb_config_error_response(exc: Exception) -> JSONResponse:
@@ -402,7 +374,7 @@ def _tapdb_runtime_error_response(_exc: Exception) -> JSONResponse:
 
 def _tapdb_runtime_error_detail() -> str:
     generic = (
-        "TapDB runtime is not available. Check TAPDB_CONFIG_PATH or MARVAIN_TAPDB_CONFIG_PATH."
+        "TapDB runtime is not available. Check MARVAIN_TAPDB_CONFIG_PATH."
     )
     try:
         from daylily_tapdb.cli.db_config import get_db_config
@@ -430,37 +402,6 @@ def _tapdb_runtime_error_detail() -> str:
             "connection."
         )
     return generic
-
-
-async def _dispatch_asgi_app(asgi_app: Any, request: Request) -> Response:
-    body = await request.body()
-    sent_body = False
-
-    async def receive() -> dict[str, Any]:
-        nonlocal sent_body
-        if sent_body:
-            return {"type": "http.request", "body": b"", "more_body": False}
-        sent_body = True
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    status_code = 500
-    headers: list[tuple[bytes, bytes]] = []
-    chunks: list[bytes] = []
-
-    async def send(message: dict[str, Any]) -> None:
-        nonlocal status_code, headers
-        if message["type"] == "http.response.start":
-            status_code = int(message["status"])
-            headers = list(message.get("headers") or [])
-        elif message["type"] == "http.response.body":
-            chunks.append(message.get("body") or b"")
-
-    await asgi_app(request.scope, receive, send)
-    return Response(
-        content=b"".join(chunks),
-        status_code=status_code,
-        headers={k.decode("latin-1"): v.decode("latin-1") for k, v in headers},
-    )
 
 
 async def _capture_asgi_response(asgi_app: Any, scope: dict[str, Any], receive: Any) -> Response:
@@ -493,7 +434,7 @@ def _tapdb_child_returned_internal_error(response: Response) -> bool:
 
 
 class MarvainTapdbMount:
-    """Lazy TapDB UI mount guarded by the Marvain browser session."""
+    """Expose read-only TapDB UI surfaces to explicitly granted graph readers."""
 
     async def __call__(self, scope, receive, send) -> None:
         request = Request(scope, receive)
@@ -506,6 +447,9 @@ class MarvainTapdbMount:
             await RedirectResponse(url=f"{_public_base_url(request)}/login", status_code=302)(scope, receive, send)
             return
 
+        require_graph_reader(user)
+        if request.method not in {"GET", "HEAD"}:
+            raise HTTPException(status_code=403, detail="The mounted TapDB interface is read-only")
         try:
             tapdb_app = _get_tapdb_web_asgi_app()
             tapdb_response = await _capture_asgi_response(tapdb_app, _tapdb_child_scope(scope, user), receive)
@@ -525,22 +469,6 @@ class MarvainTapdbMount:
 
 
 app.mount("/tapdb", MarvainTapdbMount(), name="tapdb")
-
-
-async def _api_tapdb_dag_proxy(request: Request) -> Response:
-    user = _gui_get_user(request)
-    if not user:
-        return JSONResponse(status_code=401, content={"detail": "Not authenticated"})
-    try:
-        return await _dispatch_asgi_app(_get_tapdb_dag_asgi_app(), request)
-    except MarvainTapdbConfigError as exc:
-        return _tapdb_config_error_response(exc)
-    except (RuntimeError, ValueError) as exc:
-        return _tapdb_config_error_response(exc)
-
-
-app.add_api_route("/api/dag", _api_tapdb_dag_proxy, methods=["GET", "POST"], name="api_tapdb_dag_root")
-app.add_api_route("/api/dag/{path:path}", _api_tapdb_dag_proxy, methods=["GET", "POST"], name="api_tapdb_dag")
 
 
 @app.middleware("http")
@@ -620,29 +548,9 @@ def _get_ws_context(request: Request) -> dict[str, str | None]:
     }
 
 
-def _cookie_secure(request: Request) -> bool:
-    # Prefer explicit config for reverse-proxy/Tailscale setups.
-    if str(os.getenv("HTTPS_ENABLED", "")).strip().lower() in ("true", "1", "yes"):
-        return True
-    xf_proto = str(request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-    if xf_proto == "https":
-        return True
-    try:
-        return str(request.url.scheme).lower() == "https"
-    except Exception:
-        return False
-
-
 def _public_base_url(request: Request) -> str:
     """Return the base URL from the registered shared browser-auth contract."""
-    return _web_session_config(request).effective_public_base_url
-
-
-def _web_session_config(request: Request) -> CognitoWebSessionConfig:
-    config = request.app.state.__dict__.get(CONFIG_STATE_KEY)
-    if not isinstance(config, CognitoWebSessionConfig):
-        raise RuntimeError("Cognito browser session configuration is not registered")
-    return config
+    return request.app.state.marvain_browser.public_base_url
 
 
 def _safe_next_path(next_path: str | None) -> str:
@@ -694,23 +602,19 @@ def _safe_next_app_path(request: Request, next_path: str | None) -> str:
 
 
 def _gui_get_user(request: Request) -> AuthenticatedUser | None:
-    """Resolve the shared browser principal through the canonical API boundary."""
+    """Use the same human access policy as the programmatic API."""
     try:
-        return get_browser_user(request)
+        return canonical_get_user(request)
     except HTTPException as exc:
-        if exc.status_code == 401:
+        if exc.status_code == 401 and "authorization" not in request.headers:
             return None
         raise
 
 
-def _gui_redirect_to_login(*, request: Request, next_path: str | None = None, clear_session: bool = False) -> Response:
+def _gui_redirect_to_login(*, request: Request, next_path: str | None = None) -> Response:
     safe_next = _safe_next_app_path(request, next_path)
-    request.session["_marvain_login_next"] = safe_next
-    resp: Response = RedirectResponse(url=_gui_path(request, "/login"), status_code=302)
-    if clear_session:
-        clear_session_principal(request)
-        request.session["_marvain_login_next"] = safe_next
-    return resp
+    url = _gui_path(request, "/login") + "?" + urlencode({"next": safe_next})
+    return RedirectResponse(url=url, status_code=302)
 
 
 def _gui_html_page(*, title: str, body_html: str) -> HTMLResponse:
@@ -739,118 +643,44 @@ def _gui_error_page(*, request: Request, title: str, message: str, status_code: 
 @app.get("/login", name="login", response_model=None)
 def gui_login(request: Request, next: str | None = None) -> Response:
     """Start Cognito Hosted UI using the shared library's state and redirect flow."""
-    session_cfg = _web_session_config(request)
-    stored_next = request.session.pop("_marvain_login_next", None)
-    response = start_cognito_login(
-        request, session_cfg,
-        next_path=_safe_next_app_path(request, next or stored_next),
-    )
-    response.headers["Cache-Control"] = "no-store"
-    return response
+    auth: MarvainBrowser = request.app.state.marvain_browser
+    return_path = _gui_path(request, _safe_next_app_path(request, next))
+    try:
+        return auth.browser.start(auth.login, return_path=return_path)
+    except ValueError:
+        return _gui_error_page(request=request, title="Sign-in failed", message="Invalid return path.")
+    except Unavailable:
+        return _gui_error_page(
+            request=request, title="Sign-in unavailable", message="Please try again later.", status_code=503
+        )
 
 
 @app.get("/auth/callback", name="auth_callback")
-async def gui_auth_callback(
-    request: Request,
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None,
-    error_description: str | None = None,
-) -> Response:
-    """Handle OAuth callback from Cognito."""
-    # Check for OAuth errors from Cognito
-    if error:
-        logger.warning(f"OAuth error: {error} - {error_description}")
-        return _gui_error_page(
-            request=request,
-            title="Authentication Error",
-            message=f"{error}: {error_description or 'Unknown error'}",
-            status_code=400,
-        )
-
-    if not code:
-        return _gui_error_page(
-            request=request,
-            title="Missing Authorization Code",
-            message="No authorization code was provided by the identity provider.",
-            status_code=400,
-        )
-
+def gui_auth_callback(request: Request) -> Response:
+    """Redeem the one-use Hosted UI transaction and issue a local session."""
+    auth: MarvainBrowser = request.app.state.marvain_browser
     try:
-        session_cfg = _web_session_config(request)
-
-        async def resolve_principal(tokens: dict[str, Any], _request: Request) -> SessionPrincipal:
-            id_token = tokens.get("id_token")
-            access_token = tokens.get("access_token")
-
-            if not id_token:
-                raise CognitoWebAuthError("missing_id_token", "No ID token in response from identity provider")
-
-            cognito_user = await get_user_info_from_tokens(_cfg, str(id_token), str(access_token or ""))
-            user_id = ensure_user_row(
-                _get_db(),
-                cognito_sub=cognito_user.sub,
-                email=cognito_user.email,
-            )
-            logger.info(f"User {cognito_user.email} ({cognito_user.sub}) logged in")
-            return SessionPrincipal(
-                user_sub=cognito_user.sub,
-                email=cognito_user.email,
-                name=cognito_user.name,
-                roles=cognito_user.roles,
-                cognito_groups=cognito_user.cognito_groups,
-                app_context={"user_id": user_id, "email_verified": cognito_user.email_verified},
-            )
-
-        resp = await complete_cognito_callback(
-            request,
-            session_cfg,
-            code=code,
-            state=state,
-            resolve_principal=resolve_principal,
-        )
-        resp.headers["location"] = _gui_path(request, resp.headers["location"])
-        resp.headers["Cache-Control"] = "no-store"
-        return resp
-
-    except CognitoWebAuthError as e:
-        logger.error(f"Cognito web auth error: {e}")
-        return _gui_error_page(
-            request=request,
-            title="Authentication Error",
-            message=str(e),
-            status_code=e.status_code,
-        )
-    except CognitoAuthError as e:
-        logger.error(f"Cognito auth error: {e}")
-        return _gui_error_page(
-            request=request,
-            title="Authentication Error",
-            message=str(e),
-            status_code=401,
-        )
-    except Exception:
-        logger.exception("Unexpected error during OAuth callback")
-        return _gui_error_page(
-            request=request,
-            title="Authentication Error",
-            message="An unexpected error occurred. Please try again.",
-            status_code=500,
-        )
+        return auth.browser.finish(request, auth.login)
+    except InvalidCredentials:
+        status, message = 401, "The sign-in request was canceled, invalid or expired. Please sign in again."
+    except AccessDenied:
+        status, message = 403, "A verified email address in an allowed domain is required."
+    except Unavailable:
+        status, message = 503, "Sign-in is unavailable. Please try again later."
+    response = _gui_error_page(request=request, title="Sign-in failed", message=message, status_code=status)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @app.get("/logout", name="logout")
 def gui_logout(request: Request) -> Response:
-    """Clear session and redirect to Cognito logout or logged-out page."""
-    clear_session_principal(request)
-    request.session.clear()
-
-    session_cfg = _web_session_config(request)
-    logout_url = build_logout_url(_cfg, redirect_uri=session_cfg.logout_uri)
-    resp = RedirectResponse(url=logout_url, status_code=302)
-
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
+    """Clear the signed Marvain cookie and end the Cognito Hosted UI session."""
+    auth: MarvainBrowser = request.app.state.marvain_browser
+    url = auth.login.provider.logout_url(logout_uri=f"{auth.public_base_url}/logged-out")
+    response = RedirectResponse(url=url, status_code=302)
+    auth.browser.logout(request, response)
+    return response
 
 
 @app.get("/logged-out", name="logged_out")
@@ -860,12 +690,8 @@ def gui_logged_out(request: Request) -> HTMLResponse:
 
 
 @app.get("/api/ws-auth-token", name="api_ws_auth_token")
-async def api_ws_auth_token(request: Request) -> JSONResponse:
-    """Return a Marvain session-scoped WS auth token for the current GUI user."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-
+def api_ws_auth_token(user: AuthenticatedUser = Depends(canonical_get_user)) -> JSONResponse:
+    """Issue a WebSocket hello ticket for the authenticated user. A Cognito access token also works directly."""
     token = mint_ws_session_token(
         secret_key=_session_secret,
         user_id=user.user_id,
@@ -883,7 +709,7 @@ def gui_home(request: Request) -> Response:
     user = _gui_get_user(request)
     if not user:
         return _gui_redirect_to_login(
-            request=request, next_path=str(request.scope.get("path") or "/"), clear_session=False
+            request=request, next_path=str(request.scope.get("path") or "/")
         )
 
     db = _get_db()
@@ -3956,32 +3782,47 @@ class IdentityCheckCreate(BaseModel):
 
 
 @app.post("/api/identity-checks", name="api_identity_check_create")
-def api_identity_check_create(request: Request, body: IdentityCheckCreate) -> dict:
+def api_identity_check_create(
+    request: Request, body: IdentityCheckCreate, user: AuthenticatedUser = Depends(canonical_get_user)
+) -> dict:
+    """Start a five-minute identity check for a private export or a sensitive action approval."""
     from recognition_browser import create_check
-    user = _gui_get_user(request)
-    if not user: raise HTTPException(401, "Not authenticated")
+
     return create_check(_get_db(), request=request, user=user, **body.model_dump())
 
 
 @app.post("/api/recognition/captures", name="api_recognition_capture")
-async def api_recognition_capture(request: Request) -> dict:
+async def api_recognition_capture(
+    request: Request,
+    user: AuthenticatedUser = Depends(canonical_get_user),
+    agent_id: str = Form(...),
+    space_id: str = Form(...),
+    modality: str = Form(..., description="face or voice"),
+    file: UploadFile = File(..., description="JPEG or PNG for a face, audio for a voice"),
+    person_id: str | None = Form(None),
+    check_id: str | None = Form(None),
+    session_id: str | None = Form(None),
+) -> dict:
+    """Submit one capture. Choose exactly one target, person_id, check_id or session_id (live face only)."""
     from recognition_browser import capture
-    user = _gui_get_user(request)
-    if not user: raise HTTPException(401, "Not authenticated")
-    return await capture(_get_db(), request=request, user=user, cfg=_cfg, s3=_get_s3(), sqs=_get_sqs())
+
+    return await capture(
+        _get_db(), request=request, user=user, cfg=_cfg, s3=_get_s3(), sqs=_get_sqs(),
+        agent_id=agent_id, space_id=space_id, modality=modality, file=file,
+        person_id=person_id, check_id=check_id, session_id=session_id,
+    )
 
 
 @app.get("/api/recognition/captures/{event_id}", name="api_recognition_capture_status")
-def api_recognition_capture_status(request: Request, event_id: str) -> dict:
+def api_recognition_capture_status(event_id: str, user: AuthenticatedUser = Depends(canonical_get_user)) -> dict:
+    """Read a capture's processing status, observation and quality results."""
     from recognition_browser import capture_status
-    user = _gui_get_user(request)
-    if not user: raise HTTPException(401, "Not authenticated")
+
     return capture_status(_get_db(), user=user, event_id=event_id)
 
 
-def _require_identity_check(*, request, user, agent_id, purpose, target_id):
+def _require_identity_check(*, request, user, agent_id, purpose, target_id, check_id):
     from recognition_browser import consume_check
-    check_id = request.headers.get("X-Marvain-Identity-Check")
     if not check_id:
         spaces = list_spaces_for_user(_get_db(), user_id=user.user_id)
         raise HTTPException(428, {"code":"identity_check_required","agent_id":agent_id,
@@ -3991,20 +3832,22 @@ def _require_identity_check(*, request, user, agent_id, purpose, target_id):
 
 
 @app.post("/api/sessions/{session_id}/memory-export", name="api_private_memory_export")
-def api_private_memory_export(request: Request, session_id: str) -> Response:
+def api_private_memory_export(
+    request: Request, session_id: str, user: AuthenticatedUser = Depends(canonical_get_user),
+    check_id: str | None = Header(None, alias="X-Marvain-Identity-Check"),
+) -> Response:
+    """Export authorized memories with a completed private_memory_export check. Missing check returns HTTP 428."""
     from datetime import datetime, timezone
     from dataclasses import asdict
     from api_app import _scene_for_session
     from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore
     from agent_hub.semantic_lifecycle import MarvainSemanticLifecycle
     from agent_hub.v4_runtime import resolve_human
-    user = _gui_get_user(request)
-    if not user: raise HTTPException(401,"Not authenticated")
     rows = _get_db().query("SELECT agent_id::text AS agent FROM sessions WHERE session_id=:id::uuid",{"id":session_id})
     if not rows: raise HTTPException(404,"Session not found")
     agent_id = rows[0]["agent"]
     _require_gui_admin_for_agent(_get_db(),user=user,agent_id=agent_id)
-    _require_identity_check(request=request,user=user,agent_id=agent_id,purpose="private_memory_export",target_id=session_id)
+    _require_identity_check(request=request,user=user,agent_id=agent_id,purpose="private_memory_export",target_id=session_id,check_id=check_id)
     scene, session = _scene_for_session(session_id=session_id,agent_id=agent_id)
     store = DaylilyTapdbSemanticStore.from_environment()
     _, principal = resolve_human(store=store,user_id=user.user_id,subject=user.cognito_sub)
@@ -4016,21 +3859,19 @@ def api_private_memory_export(request: Request, session_id: str) -> Response:
 
 
 @app.post("/api/recognition/hypotheses/{hypothesis_id}/review", name="api_recognition_review")
-def api_recognition_review(request: Request, hypothesis_id: str, body: RecognitionReviewIn) -> dict[str, Any]:
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(401, "Not authenticated")
+def api_recognition_review(
+    hypothesis_id: str, body: RecognitionReviewIn, user: AuthenticatedUser = Depends(canonical_get_user)
+) -> dict[str, Any]:
+    """Submit the authorized reviewer's decision on a recognition hypothesis."""
     return review_recognition_hypothesis(hypothesis_id=hypothesis_id, body=body, user=user)
 
 
 @app.post("/api/recognition/biometrics/{projection_id}/revoke", name="api_recognition_revoke_biometric")
 def api_recognition_revoke_biometric(
-    request: Request, projection_id: str, body: BiometricProjectionRevoke | None = None
+    projection_id: str, body: BiometricProjectionRevoke | None = None,
+    user: AuthenticatedUser = Depends(canonical_get_user),
 ) -> dict[str, Any]:
     """Revoke an active voiceprint or faceprint projection."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
 
     db = _get_db()
     from recognition_browser import revoke_projection
@@ -4762,11 +4603,11 @@ def api_get_action(request: Request, action_id: str) -> dict:
 
 
 @app.post("/api/actions/{action_id}/approve", name="api_approve_action")
-def api_approve_action(request: Request, action_id: str) -> dict:
-    """Approve a proposed action."""
-    user = _gui_get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+def api_approve_action(
+    request: Request, action_id: str, user: AuthenticatedUser = Depends(canonical_get_user),
+    check_id: str | None = Header(None, alias="X-Marvain-Identity-Check"),
+) -> dict:
+    """Record a human approval. Sensitive actions require a sensitive_action_approval check or return HTTP 428."""
 
     db = _get_db()
 
@@ -4792,10 +4633,12 @@ def api_approve_action(request: Request, action_id: str) -> dict:
 
     from agent_hub.action_service import requires_identity_check
     full_action = load_action(db, action_id)
+    if full_action is None:
+        raise HTTPException(404, "Action not found")
     identity_check_id = None
     if requires_identity_check(full_action["required_scopes"]):
         identity_check_id = _require_identity_check(request=request, user=user, agent_id=str(action["agent_id"]),
-            purpose="sensitive_action_approval", target_id=action_id)
+            purpose="sensitive_action_approval", target_id=action_id, check_id=check_id)
 
     try:
         approve_action(
@@ -7740,7 +7583,7 @@ def gui_profile(request: Request) -> Response:
     user = _gui_get_user(request)
     if not user:
         return _gui_redirect_to_login(
-            request=request, next_path=str(request.scope.get("path") or "/"), clear_session=False
+            request=request, next_path=str(request.scope.get("path") or "/")
         )
 
     db = _get_db()
@@ -7799,7 +7642,7 @@ def gui_livekit_test(request: Request, space_id: str | None = None) -> Response:
     user = _gui_get_user(request)
     if not user:
         return _gui_redirect_to_login(
-            request=request, next_path=str(request.scope.get("path") or "/"), clear_session=False
+            request=request, next_path=str(request.scope.get("path") or "/")
         )
 
     # Fetch spaces for dropdown
@@ -7846,7 +7689,7 @@ def gui_agent_detail(request: Request, agent_id: str) -> Response:
     user = _gui_get_user(request)
     if not user:
         return _gui_redirect_to_login(
-            request=request, next_path=str(request.scope.get("path") or "/"), clear_session=False
+            request=request, next_path=str(request.scope.get("path") or "/")
         )
 
     db = _get_db()

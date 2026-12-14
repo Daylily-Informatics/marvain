@@ -33,7 +33,8 @@ from agent_hub.memberships import check_agent_permission, list_agents_for_user
 from agent_hub.metrics import emit_count, emit_ms
 from agent_hub.rds_data import RdsData, RdsDataEnv
 from agent_hub.secrets import get_secret_json
-from agent_hub.session_tokens import verify_ws_session_token
+from agent_hub.session_tokens import SESSION_WS_TOKEN_PREFIX, verify_ws_session_token
+from daylily_auth_cognito.errors import AccessDenied, Unavailable
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -88,15 +89,14 @@ def _get_session_secret() -> str:
 
 
 def _authenticate_browser_or_cognito_token(access_token: str) -> AuthenticatedUser:
-    try:
-        payload = verify_ws_session_token(secret_key=_get_session_secret(), token=access_token, max_age=_WS_AUTH_TTL)
-        return AuthenticatedUser(
-            user_id=str(payload["user_id"]),
-            cognito_sub=str(payload["cognito_sub"]),
-            email=(str(payload.get("email")).strip() if payload.get("email") else None),
-        )
-    except PermissionError:
+    if not access_token.startswith(SESSION_WS_TOKEN_PREFIX):
         return authenticate_user_access_token(_get_db(), access_token)
+    payload = verify_ws_session_token(secret_key=_get_session_secret(), token=access_token, max_age=_WS_AUTH_TTL)
+    return AuthenticatedUser(
+        user_id=str(payload["user_id"]),
+        cognito_sub=str(payload["cognito_sub"]),
+        email=payload["email"],
+    )
 
 
 def _mgmt_api(event):
@@ -571,8 +571,14 @@ def handler(event, context):
                 logger.info("[hello] Attempting to authenticate browser/user token, length=%s", len(access_token))
                 user = _authenticate_browser_or_cognito_token(access_token)
                 logger.info(f"[hello] Authentication successful for user_id={user.user_id}")
-            except PermissionError as e:
-                logger.error(f"[hello] Authentication failed: {e}")
+            except Unavailable:
+                _send(event, connection_id, {"type": "hello", "ok": False, "error": "authentication_unavailable"})
+                return {"statusCode": 200, "body": "ok"}
+            except AccessDenied:
+                _send(event, connection_id, {"type": "hello", "ok": False, "error": "access_denied"})
+                return {"statusCode": 200, "body": "ok"}
+            except PermissionError:
+                logger.warning("[hello] Authentication failed")
                 _send(event, connection_id, {"type": "hello", "ok": False, "error": "invalid_access_token"})
                 return {"statusCode": 200, "body": "ok"}
 

@@ -6,8 +6,8 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from daylily_auth_cognito.runtime.jwks import JWKSCache
-from jose import JWTError, jwt
+from daylily_auth_cognito.errors import AccessDenied, InvalidCredentials
+from daylily_auth_cognito.runtime import CognitoVerifier
 
 _SCOPE = re.compile(r"[\x21\x23-\x5B\x5D-\x7E]+")
 
@@ -70,36 +70,22 @@ class DotOAuthPrincipal:
 
 class DotOAuthVerifier:
     def __init__(self, config: DotOAuthConfig) -> None:
-        self.config = config
-        self.jwks = JWKSCache(config.cognito_region, config.cognito_user_pool_id)
+        self.verifier = CognitoVerifier(
+            region=config.cognito_region,
+            user_pool_id=config.cognito_user_pool_id,
+            client_id=config.client_id,
+            resource=config.resource_uri,
+        )
 
     def authenticate(self, authorization: str, required_scope: str) -> DotOAuthPrincipal:
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() != "bearer" or not token or any(character.isspace() for character in token):
             raise DotAuthenticationError("invalid_token", "A linked account access token is required.")
 
-        # daylily-auth-cognito 2.1.5's verifier supplies no audience to JOSE.
-        # Its shared JWKS cache still owns key retrieval for audience-bound tokens.
         try:
-            key_id = jwt.get_unverified_header(token).get("kid")
-            if not isinstance(key_id, str) or not key_id:
-                raise DotAuthenticationError("invalid_token", "The linked account access token is invalid.")
-            key = self.jwks.get_key(key_id)
-            claims = jwt.decode(
-                token,
-                key,
-                algorithms=["RS256"],
-                issuer=self.config.issuer,
-                audience=self.config.resource_uri,
-                options={"require_exp": True, "require_iss": True, "require_aud": True, "require_sub": True},
-            )
-        except (JWTError, KeyError) as exc:
+            verified = self.verifier.verify_access(token, required_scopes=frozenset({required_scope}))
+        except InvalidCredentials as exc:
             raise DotAuthenticationError("invalid_token", "The linked account access token is invalid.") from exc
-
-        subject = claims["sub"]
-        if claims.get("token_use") != "access" or claims.get("client_id") != self.config.client_id or not subject:
-            raise DotAuthenticationError("invalid_token", "The linked account access token is invalid.")
-        scopes = claims.get("scope")
-        if not isinstance(scopes, str) or required_scope not in scopes.split():
-            raise DotAuthenticationError("insufficient_scope", "The linked account must grant this tool's scope.")
-        return DotOAuthPrincipal(issuer=claims["iss"], subject=subject)
+        except AccessDenied as exc:
+            raise DotAuthenticationError("insufficient_scope", "The linked account must grant this tool's scope.") from exc
+        return DotOAuthPrincipal(issuer=verified.issuer, subject=verified.subject)

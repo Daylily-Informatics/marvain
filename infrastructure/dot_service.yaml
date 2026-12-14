@@ -25,9 +25,17 @@ Parameters:
   AuroraDatabaseName:
     Type: String
     MinLength: 1
-  AuroraSecretArn:
+  AuroraClusterIdentifier:
     Type: String
     MinLength: 1
+  TapdbRuntimeUsername:
+    Type: String
+    Default: ''
+    Description: Dedicated runtime role bound to the Dot agent tenant when enabled.
+  TapdbRuntimeSecretArn:
+    Type: String
+    Default: ''
+    Description: Credentials for the dedicated Dot runtime role.
   SecretsEndpointSecurityGroupId:
     Type: AWS::EC2::SecurityGroup::Id
   DotImageRepositoryUri:
@@ -56,6 +64,10 @@ Rules:
         AssertDescription: Enabled runtime requires the published dot image digest.
       - Assert: !Not [!Equals [!Ref DotBindingSecretArn, '']]
         AssertDescription: Enabled runtime requires the selected dot binding secret ARN.
+      - Assert: !Not [!Equals [!Ref TapdbRuntimeUsername, '']]
+        AssertDescription: Enabled runtime requires the dedicated Dot TapDB username.
+      - Assert: !Not [!Equals [!Ref TapdbRuntimeSecretArn, '']]
+        AssertDescription: Enabled runtime requires the dedicated Dot TapDB secret ARN.
 
 Conditions:
   RuntimeEnabled: !Equals [!Ref DotRuntimeMode, enabled]
@@ -218,7 +230,7 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource:
-                  - !Ref AuroraSecretArn
+                  - !Ref TapdbRuntimeSecretArn
                   - !Ref DotBindingSecretArn
                   - !If [HasEventsSecret, !Ref DotEventsSecretArn, !Ref AWS::NoValue]
 
@@ -263,7 +275,15 @@ Resources:
             - Name: TAPDB_DB_NAME
               Value: !Ref AuroraDatabaseName
             - Name: TAPDB_DB_SECRET_ARN
-              Value: !Ref AuroraSecretArn
+              Value: !Ref TapdbRuntimeSecretArn
+            - Name: TAPDB_DB_USERNAME
+              Value: !Ref TapdbRuntimeUsername
+            - Name: TAPDB_CLUSTER_IDENTIFIER
+              Value: !Ref AuroraClusterIdentifier
+            - Name: TAPDB_SSLROOTCERT
+              Value: /app/layers/shared/python/agent_hub/certs/rds-ca-bundle.pem
+            - Name: MARVAIN_TAPDB_CONFIG_PATH
+              Value: /tmp/marvain-tapdb.json
             - Name: MERIDIAN_DOMAIN_CODE
               Value: V
             - Name: TAPDB_OWNER_REPO

@@ -114,54 +114,54 @@ def authenticate_user_access_token(db: RdsData, access_token: str) -> Authentica
     if not access_token:
         raise PermissionError("Missing access token")
 
-    try:
-        claims = _cognito_token_verifier().verify_token(access_token)
-    except Exception as e:
-        raise PermissionError(f"Invalid access token: {e}")
+    from botocore.exceptions import BotoCoreError, ClientError
+    from daylily_auth_cognito.errors import AccessDenied, InvalidCredentials, Unavailable
 
-    if not isinstance(claims, dict):
-        raise PermissionError("Cognito verifier returned malformed claims")
-    sub = claims.get("sub")
-    if not isinstance(sub, str) or not sub or sub != sub.strip():
-        raise PermissionError("Cognito token missing sub")
     from agent_hub.auth_policy import require_allowed_human_email
+    from agent_hub.cognito import token_verifier
     from agent_hub.config import load_config
 
     cfg = load_config()
     try:
-        attributes = _cognito_admin_client(user_pool_id=cfg.cognito_user_pool_id).cognito.get_user(
-            AccessToken=access_token
-        )["UserAttributes"]
-    except Exception as exc:
-        raise PermissionError("Unable to resolve Cognito user attributes") from exc
+        verified = token_verifier(cfg).verify_access(
+            access_token, required_scopes=frozenset({"aws.cognito.signin.user.admin"})
+        )
+    except InvalidCredentials as exc:
+        raise PermissionError("Invalid access token") from exc
+
+    admin = _cognito_admin_client(user_pool_id=cfg.cognito_user_pool_id, region=cfg.cognito_region)
+    try:
+        attributes = admin.cognito.get_user(AccessToken=access_token)["UserAttributes"]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] in {"NotAuthorizedException", "UserNotFoundException"}:
+            raise PermissionError("Invalid access token") from exc
+        raise Unavailable("Cognito user information unavailable") from exc
+    except BotoCoreError as exc:
+        raise Unavailable("Cognito user information unavailable") from exc
     by_name = {item["Name"]: item["Value"] for item in attributes}
-    email = require_allowed_human_email(
-        email=by_name.get("email"), email_verified=by_name.get("email_verified") == "true",
-        allowed_domains=cfg.auth_allowed_email_domains,
-    )
+    if by_name.get("sub") != verified.subject:
+        raise PermissionError("Cognito subject mismatch")
+    try:
+        email = require_allowed_human_email(
+            email=by_name.get("email"),
+            email_verified=by_name.get("email_verified") == "true",
+            allowed_domains=cfg.auth_allowed_email_domains,
+        )
+    except PermissionError as exc:
+        raise AccessDenied("A verified email in an allowed domain is required") from exc
 
-    user_id = ensure_user_row(db, cognito_sub=sub, email=email)
-    return AuthenticatedUser(user_id=user_id, cognito_sub=sub, email=email)
+    user_id = ensure_user_row(db, cognito_sub=verified.subject, email=email)
+    return AuthenticatedUser(user_id=user_id, cognito_sub=verified.subject, email=email)
 
 
-def _cognito_token_verifier():
-    from agent_hub.cognito import _token_verifier
-    from agent_hub.config import load_config
-
-    return _token_verifier(load_config())
-
-
-def _cognito_admin_client(*, user_pool_id: str | None = None):
+def _cognito_admin_client(*, user_pool_id: str | None, region: str):
+    import boto3
     from daylily_auth_cognito.admin.client import CognitoAdminClient
 
-    from agent_hub.config import load_config
-
-    cfg = load_config()
-    if not cfg.cognito_region:
+    if not region:
         raise ValueError("Cognito region is required")
     return CognitoAdminClient(
-        region=str(cfg.cognito_region),
-        user_pool_id=user_pool_id,
+        region=region, user_pool_id=user_pool_id, client=boto3.client("cognito-idp", region_name=region)
     )
 
 
@@ -182,7 +182,9 @@ def lookup_cognito_user_by_email(*, user_pool_id: str, email: str) -> tuple[str,
     safe_email = email.replace('"', '\\"')
     from daylily_auth_cognito.admin.users import list_users as list_cognito_admin_users
 
-    admin = _cognito_admin_client(user_pool_id=user_pool_id)
+    from agent_hub.config import load_config
+
+    admin = _cognito_admin_client(user_pool_id=user_pool_id, region=load_config().cognito_region)
     users = list_cognito_admin_users(admin, limit=2, filter_expression=f'email = "{safe_email}"')
     if not users:
         raise LookupError("user not found")
@@ -199,19 +201,12 @@ def lookup_cognito_user_by_email(*, user_pool_id: str, email: str) -> tuple[str,
 
 def list_cognito_users(*, user_pool_id: str, region: str | None = None) -> list[dict[str, Any]]:
     """List Cognito users through the shared daylily-auth-cognito boundary."""
-    from daylily_auth_cognito.admin.client import CognitoAdminClient
     from daylily_auth_cognito.admin.users import list_users as list_cognito_admin_users
 
     from agent_hub.config import load_config
 
-    cfg = load_config()
-    resolved_region = region if region is not None else cfg.cognito_region
-    if not resolved_region:
-        raise ValueError("Cognito region is required")
-    admin = CognitoAdminClient(
-        region=str(resolved_region),
-        user_pool_id=user_pool_id,
-    )
+    resolved_region = region if region is not None else load_config().cognito_region
+    admin = _cognito_admin_client(region=resolved_region, user_pool_id=user_pool_id)
     return list_cognito_admin_users(admin)
 
 

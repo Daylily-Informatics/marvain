@@ -30,7 +30,6 @@ def _load_hub_api_app_module():
     os.environ.setdefault("DB_SECRET_ARN", "arn:aws:secretsmanager:us-west-2:123:secret:dummy")
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
-    os.environ.setdefault("SESSION_SECRET_KEY", "test-only-session-secret")
     os.environ.setdefault("OPENAI_EMBED_MODEL", "test-embedding-model")
 
     api_app_py = repo_root / "functions" / "hub_api" / "api_app.py"
@@ -39,7 +38,9 @@ def _load_hub_api_app_module():
     mod = importlib.util.module_from_spec(spec)
     # Register in sys.modules so Pydantic/FastAPI can resolve postponed annotations.
     sys.modules[spec.name] = mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(mod)
     return mod
 

@@ -124,7 +124,6 @@ def test_observability_failure_scenarios_api_requires_auth_and_returns_catalog()
     os.environ.setdefault("DB_SECRET_ARN", "arn:aws:secretsmanager:us-west-2:123:secret:dummy")
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
-    os.environ.setdefault("SESSION_SECRET_KEY", "test-session-secret")
 
     for mod_name in ("api_app", "hub_api_app_for_observability_test"):
         sys.modules.pop(mod_name, None)
@@ -135,7 +134,9 @@ def test_observability_failure_scenarios_api_requires_auth_and_returns_catalog()
     assert spec and spec.loader
     hub_app = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = hub_app
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(hub_app)
 
     request = mock.Mock()

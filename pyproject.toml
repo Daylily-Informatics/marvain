@@ -11,10 +11,10 @@ requires-python = ">=3.12"
 dependencies = [
   "amazon-transcribe",
   "boto3",
-  "cli-core-yo==2.1.1",
+  "cli-core-yo==3.0.3",
   "cryptography",
-  "daylily-auth-cognito==2.1.9",
-  "daylily-tapdb[admin]==7.0.13",
+  "daylily-auth-cognito[web,cli]==4.0.0",
+  "daylily-tapdb[gui]==15.0.2",
   "fastapi",
   "httpx",
   "insightface",
@@ -55,6 +55,9 @@ marvain = "marvain_cli.__main__:main"
 [tool.setuptools.packages.find]
 where = [".", "layers/shared/python"]
 include = ["marvain_cli*", "agent_hub*"]
+
+[tool.setuptools.package-data]
+agent_hub = ["certs/rds-ca-bundle.pem"]
 
 [tool.setuptools_scm]
 version_scheme = "guess-next-dev"

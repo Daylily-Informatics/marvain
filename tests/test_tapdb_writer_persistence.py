@@ -109,6 +109,14 @@ class FakeStore:
     def __init__(self) -> None:
         self.connection = FakeConnection()
         self.factory = FakeFactory()
+        self.attachments: list[dict[str, Any]] = []
+
+    def attach_external_reference(self, session, source, **kwargs):
+        self.attachments.append({"source": source.euid, **kwargs})
+        return SimpleNamespace(
+            reference=SimpleNamespace(euid="persisted-object-2"),
+            lineage=SimpleNamespace(euid="persisted-lineage-1"),
+        )
 
 
 def _record_payload() -> dict[str, Any]:
@@ -117,7 +125,7 @@ def _record_payload() -> dict[str, Any]:
         source_table="events",
         source_id=SOURCE_ID,
     )
-    template_code = semantic_record_target("MVN/event/sensor/1.0/")
+    template_code = semantic_record_target("marvain/event/sensor/1.0/")
     key = semantic_idempotency_key(reference, operation="record", target=template_code)
     return {
         "action": "record",
@@ -143,7 +151,7 @@ def test_writer_retry_uses_native_inbox_and_does_not_duplicate_objects(
         received_payloads.append(kwargs)
         return SimpleNamespace(status=next(receipt_statuses), receipt_machine_uuid=RECEIPT_ID)
 
-    monkeypatch.setattr(writer, "_store", lambda: store)
+    monkeypatch.setattr(writer, "_store", lambda operation_id: store)
     monkeypatch.setattr(writer, "receive_message", fake_receive_message)
     monkeypatch.setattr(
         writer,
@@ -169,16 +177,11 @@ def test_writer_retry_uses_native_inbox_and_does_not_duplicate_objects(
         "receipt_id": str(RECEIPT_ID),
         "semantic_id": "persisted-object-1",
     }
-    assert len(store.factory.created) == 2
-    assert store.factory.created[1]["template_code"] == writer.EXTERNAL_REFERENCE_TEMPLATE_CODE
-    assert store.factory.created[1]["properties"]["foreign_uid"] == (f"agent/{AGENT_ID}/events/{SOURCE_ID}")
-    assert store.factory.linked == [
-        {
-            "parent": "persisted-object-1",
-            "child": "persisted-object-2",
-            "relationship_type": "has_external_reference",
-        }
-    ]
+    assert len(store.factory.created) == 1
+    assert len(store.attachments) == 1
+    assert store.attachments[0]["source"] == "persisted-object-1"
+    assert store.attachments[0]["properties"]["foreign_uid"] == f"agent/{AGENT_ID}/events/{SOURCE_ID}"
+    assert store.attachments[0]["relationship_type"] == "has_external_reference"
     assert transitions == [
         ("processing", uuid.UUID(payload["idempotency_key"])),
         ("processed", uuid.UUID(payload["idempotency_key"])),
@@ -194,7 +197,7 @@ def test_writer_failure_is_retriable_and_records_sync_failure(monkeypatch: pytes
     store = FakeStore()
     transitions: list[str] = []
 
-    monkeypatch.setattr(writer, "_store", lambda: store)
+    monkeypatch.setattr(writer, "_store", lambda operation_id: store)
     monkeypatch.setattr(
         writer,
         "receive_message",
@@ -222,7 +225,7 @@ def test_writer_failure_is_retriable_and_records_sync_failure(monkeypatch: pytes
 def test_writer_rejects_idempotency_key_not_derived_from_reference(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _record_payload()
     payload["idempotency_key"] = "55555555-5555-4555-8555-555555555555"
-    monkeypatch.setattr(writer, "_store", lambda: pytest.fail("store must not be opened for an invalid envelope"))
+    monkeypatch.setattr(writer, "_store", lambda operation_id: pytest.fail("store must not be opened for an invalid envelope"))
 
     with pytest.raises(ValueError, match="does not match"):
         writer._dispatch_idempotent(payload)

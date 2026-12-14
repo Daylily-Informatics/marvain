@@ -22,6 +22,22 @@ Parameters:
     Type: String
     Description: Existing Secrets Manager ARN containing the Hub 4.x bindings JSON.
     AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+  OperationalDbSecretArn:
+    Type: String
+    Description: Marvain Data API login for operational tables only. Keep the Aurora owner out of Lambda.
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+  TapdbRuntimeSecretArn:
+    Type: String
+    Description: Provisioned TapDB runtime credential for the Marvain database, separate from its owner.
+    AllowedPattern: '^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$'
+  TapdbGraphReaderSubjects:
+    Type: String
+    Default: ''
+    Description: Comma-separated Cognito subjects granted read access across all Marvain agents. Empty grants no access.
+  TapdbRuntimeUsername:
+    Type: String
+    Description: Native TapDB runtime principal registered for this deployment.
+    AllowedPattern: '^[a-z_][a-z0-9_]{0,62}$'
   OpenAIEmbedModel:
     Type: String
     Description: OpenAI embedding model used for memory creation.
@@ -108,12 +124,12 @@ Parameters:
   GuiCallbackUrls:
     Type: CommaDelimitedList
     Description: Allowed Cognito callback URLs for the (local) GUI OAuth flow
-    Default: "http://localhost:8084/auth/callback,https://localhost:8084/auth/callback"
+    Default: "https://localhost:8084/auth/callback"
 
   GuiLogoutUrls:
     Type: CommaDelimitedList
     Description: Allowed Cognito logout URLs for the (local) GUI OAuth flow
-    Default: "http://localhost:8084/logged-out,https://localhost:8084/logged-out"
+    Default: "https://localhost:8084/logged-out"
 
   ArtifactCorsAllowedOrigins:
     Type: CommaDelimitedList
@@ -505,6 +521,20 @@ Resources:
       MessageRetentionPeriod: 1209600
       SqsManagedSseEnabled: true
 
+  OAuthTransactionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: state
+          AttributeType: S
+      KeySchema:
+        - AttributeName: state
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
   # -----------------------------
   # WebSocket connection registry
   # -----------------------------
@@ -599,7 +629,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           ARTIFACT_BUCKET: !Ref ArtifactBucket
           RECOGNITION_AGENT_ID: !Ref RecognitionAgentId
@@ -616,7 +646,7 @@ Resources:
               Resource: !GetAtt AuroraCluster.DBClusterArn
             - Effect: Allow
               Action: secretsmanager:GetSecretValue
-              Resource: !Ref DbCredentialsSecret
+              Resource: !Ref OperationalDbSecretArn
       Events:
         Capture:
           Type: SQS
@@ -681,7 +711,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           TRANSCRIPT_QUEUE_URL: !Ref TranscriptQueue
           ACTION_QUEUE_URL: !Ref ActionQueue
@@ -692,6 +722,8 @@ Resources:
           DOG_MATCH_SIMILARITY: '0.70'
           DOG_MATCH_MARGIN: '0.05'
           TAPDB_WRITER_QUEUE_URL: !Ref TapdbWriterQueue
+          MARVAIN_TAPDB_CONFIG_SOURCE: hosted
+          MARVAIN_TAPDB_GRAPH_READER_SUBJECTS: !Ref TapdbGraphReaderSubjects
           SEMANTIC_OUTBOX_DISPATCHER_FUNCTION_NAME: !Ref SemanticOutboxDispatcherFunction
           INTEGRATION_QUEUE_URL: !Ref IntegrationQueue
           AUDIT_BUCKET: !Ref AuditBucket
@@ -699,12 +731,13 @@ Resources:
           MARVAIN_V4_BINDINGS_SECRET_ARN: !Ref MarvainV4BindingsSecretArn
           TAPDB_DB_HOST: !GetAtt AuroraCluster.Endpoint.Address
           TAPDB_DB_PORT: !GetAtt AuroraCluster.Endpoint.Port
-          TAPDB_DB_SECRET_ARN: !Ref DbCredentialsSecret
+          TAPDB_DB_SECRET_ARN: !Ref TapdbRuntimeSecretArn
           TAPDB_DB_NAME: !Ref DbName
-          TAPDB_SSLROOTCERT: /var/task/certs/rds-ca-bundle.pem
-          TAPDB_DB_USERNAME: !Sub '{{resolve:secretsmanager:${DbCredentialsSecret}:SecretString:username}}'
+          TAPDB_SSLROOTCERT: /opt/python/agent_hub/certs/rds-ca-bundle.pem
+          TAPDB_DB_USERNAME: !Ref TapdbRuntimeUsername
           TAPDB_CLUSTER_IDENTIFIER: !Ref AuroraCluster
           MARVAIN_TAPDB_CONFIG_PATH: /tmp/marvain-tapdb.json
+          MARVAIN_TAPDB_TEMPLATE_ROOT: /opt/tapdb_templates
           MERIDIAN_DOMAIN_CODE: V
           TAPDB_OWNER_REPO: marvain
           OPENAI_EMBED_MODEL: !Ref OpenAIEmbedModel
@@ -713,8 +746,10 @@ Resources:
           ADMIN_SECRET_ARN: !Ref AdminApiKeySecret
           OPENAI_SECRET_ARN: !Ref OpenAICredentialsSecretArn
           LIVEKIT_URL: !Ref LiveKitUrl
+          LIVEKIT_AGENT_NAME: !Sub '${AWS::StackName}-${AWS::Region}-${AWS::AccountId}'
           LIVEKIT_SECRET_ARN: !Ref LiveKitCredentialsSecretArn
           # Cognito settings
+          MARVAIN_OAUTH_TRANSACTIONS_TABLE: !Ref OAuthTransactionsTable
           COGNITO_REGION: !Ref AWS::Region
           COGNITO_USER_POOL_ID: !Ref CognitoUserPool
           COGNITO_APP_CLIENT_ID: !Ref CognitoUserPoolClientNative
@@ -740,6 +775,11 @@ Resources:
             - Effect: Allow
               Action: cognito-idp:ListUsers
               Resource: !GetAtt CognitoUserPool.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt OAuthTransactionsTable.Arn
             - Effect: Allow
               Action: s3:GetObjectVersion
               Resource:
@@ -777,8 +817,9 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
                 - !Ref MarvainV4BindingsSecretArn
+                - !Ref TapdbRuntimeSecretArn
                 - !Ref AdminApiKeySecret
                 - !Ref OpenAICredentialsSecretArn
                 - !Ref LiveKitCredentialsSecretArn
@@ -1035,6 +1076,8 @@ Resources:
               Value: /dev/null
             - Name: LIVEKIT_URL
               Value: !Ref LiveKitUrl
+            - Name: LIVEKIT_AGENT_NAME
+              Value: !Sub '${AWS::StackName}-${AWS::Region}-${AWS::AccountId}'
             - Name: HUB_API_BASE
               Value: !Sub https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
             - Name: MARVAIN_WORKER_VERSION
@@ -1149,7 +1192,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           TAPDB_WRITER_QUEUE_URL: !Ref TapdbWriterQueue
           SEMANTIC_OUTBOX_DISPATCHER_ID: !Sub ${AWS::StackName}-semantic-outbox-dispatcher
@@ -1172,7 +1215,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
             - Effect: Allow
               Action:
                 - sqs:SendMessage
@@ -1308,8 +1351,13 @@ Resources:
         Variables:
           TAPDB_DB_HOST: !GetAtt AuroraCluster.Endpoint.Address
           TAPDB_DB_PORT: !GetAtt AuroraCluster.Endpoint.Port
-          TAPDB_DB_SECRET_ARN: !Ref DbCredentialsSecret
+          TAPDB_DB_SECRET_ARN: !Ref TapdbRuntimeSecretArn
           TAPDB_DB_NAME: !Ref DbName
+          TAPDB_SSLROOTCERT: /opt/python/agent_hub/certs/rds-ca-bundle.pem
+          TAPDB_DB_USERNAME: !Ref TapdbRuntimeUsername
+          TAPDB_CLUSTER_IDENTIFIER: !Ref AuroraCluster
+          MARVAIN_TAPDB_CONFIG_PATH: /tmp/marvain-tapdb.json
+          MARVAIN_TAPDB_TEMPLATE_ROOT: /opt/tapdb_templates
           MERIDIAN_DOMAIN_CODE: V
           TAPDB_OWNER_REPO: marvain
           MARVAIN_METRICS_NAMESPACE: "Marvain"
@@ -1325,7 +1373,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref TapdbRuntimeSecretArn
             - !If
               - DotEventsEnabled
               - Effect: Allow
@@ -1354,7 +1402,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           ACTION_QUEUE_URL: !Ref ActionQueue
           TAPDB_WRITER_QUEUE_URL: !Ref TapdbWriterQueue
@@ -1387,7 +1435,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
                 - !Ref OpenAICredentialsSecretArn
                 - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}/integrations/*
             - Effect: Allow
@@ -1438,7 +1486,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           AUDIT_BUCKET: !Ref AuditBucket
           TAPDB_WRITER_QUEUE_URL: !Ref TapdbWriterQueue
@@ -1467,7 +1515,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
                 - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}/integrations/*
             - Effect: Allow
               Action:
@@ -1498,7 +1546,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           INTEGRATION_QUEUE_URL: !Ref IntegrationQueue
           AUDIT_BUCKET: !Ref AuditBucket
@@ -1518,7 +1566,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
                 - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AWS::StackName}/integrations/*
             - Effect: Allow
               Action:
@@ -1550,7 +1598,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           WS_TABLE: !Ref WsConnectionsTable
           WS_SUBSCRIPTIONS_TABLE: !Ref WsSubscriptionsTable
@@ -1573,7 +1621,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
             - Effect: Allow
               Action:
                 - execute-api:ManageConnections
@@ -1597,7 +1645,7 @@ Resources:
       Environment:
         Variables:
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           AUDIT_BUCKET: !Ref AuditBucket
           RETENTION_SWEEPER_BATCH_SIZE: "200"
@@ -1616,7 +1664,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
             - Effect: Allow
               Action:
                 - s3:PutObject
@@ -1670,7 +1718,7 @@ Resources:
           WS_TABLE: !Ref WsConnectionsTable
           WS_SUBSCRIPTIONS_TABLE: !Ref WsSubscriptionsTable
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
       Policies:
         - AWSLambdaBasicExecutionRole
@@ -1686,7 +1734,7 @@ Resources:
             - Effect: Allow
               Action:
                 - secretsmanager:GetSecretValue
-              Resource: !Ref DbCredentialsSecret
+              Resource: !Ref OperationalDbSecretArn
 
   WsMessageFunction:
     Type: AWS::Serverless::Function
@@ -1703,7 +1751,7 @@ Resources:
           WS_AUTH_TTL_SECONDS: "3600"
           SESSION_SECRET_ARN: !Ref SessionSecret
           DB_RESOURCE_ARN: !GetAtt AuroraCluster.DBClusterArn
-          DB_SECRET_ARN: !Ref DbCredentialsSecret
+          DB_SECRET_ARN: !Ref OperationalDbSecretArn
           DB_NAME: !Ref DbName
           ACTION_QUEUE_URL: !Ref ActionQueue
           COGNITO_REGION: !Ref AWS::Region
@@ -1726,7 +1774,7 @@ Resources:
               Action:
                 - secretsmanager:GetSecretValue
               Resource:
-                - !Ref DbCredentialsSecret
+                - !Ref OperationalDbSecretArn
                 - !Ref SessionSecret
             - Effect: Allow
               Action:
@@ -2029,8 +2077,14 @@ Outputs:
     Description: Aurora database name for selected service configuration.
     Value: !Ref DbName
   MarvainAuroraSecretArn:
-    Description: Aurora credential secret ARN for selected service configuration.
+    Description: Aurora owner credential for database provisioning.
     Value: !Ref DbCredentialsSecret
+  MarvainAuroraClusterIdentifier:
+    Value: !Ref AuroraCluster
+  MarvainTapdbRuntimeUsername:
+    Value: !Ref TapdbRuntimeUsername
+  MarvainTapdbRuntimeSecretArn:
+    Value: !Ref TapdbRuntimeSecretArn
   HubRestApiBase:
     Description: Base URL for Hub REST API
     Value: !Sub https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
@@ -2055,12 +2109,18 @@ Outputs:
   LiveKitUrl:
     Description: LiveKit server URL for media connections
     Value: !Ref LiveKitUrl
+  LiveKitAgentName:
+    Description: LiveKit responder dispatch name for this deployment
+    Value: !Sub '${AWS::StackName}-${AWS::Region}-${AWS::AccountId}'
+  OAuthTransactionsTableName:
+    Description: Single-use Marvain browser login transactions
+    Value: !Ref OAuthTransactionsTable
   DbClusterArn:
     Description: Aurora cluster ARN (Data API resourceArn)
     Value: !GetAtt AuroraCluster.DBClusterArn
   DbSecretArn:
-    Description: Aurora credentials secret ARN (Data API secretArn)
-    Value: !Ref DbCredentialsSecret
+    Description: Marvain operational login for Data API calls
+    Value: !Ref OperationalDbSecretArn
   DbName:
     Description: Database name
     Value: !Ref DbName
@@ -2110,17 +2170,8 @@ Outputs:
       - !Sub https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse
       - !Sub https://marvain-${StageName}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com/oauth2/idpresponse
   CognitoLoginUrl:
-    Description: Cognito Hosted UI login URL (uses the first GUI callback URL)
-    Value: !If
-      - HasCognitoDomainPrefix
-      - !Sub
-          - https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/login?client_id=${ClientId}&response_type=code&scope=openid+email+profile&redirect_uri=${RedirectUri}
-          - RedirectUri: !Select [0, !Ref GuiCallbackUrls]
-            ClientId: !Ref CognitoUserPoolClientNative
-      - !Sub
-          - https://marvain-${StageName}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com/login?client_id=${ClientId}&response_type=code&scope=openid+email+profile&redirect_uri=${RedirectUri}
-          - RedirectUri: !Select [0, !Ref GuiCallbackUrls]
-            ClientId: !Ref CognitoUserPoolClientNative
+    Description: Start a one-time sign-in transaction through Marvain before redirecting to Cognito.
+    Value: !Sub https://${HubApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/login
   SessionSecretArn:
     Description: Secrets Manager ARN containing session secret key
     Value: !Ref SessionSecret

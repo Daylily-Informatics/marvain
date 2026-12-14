@@ -9,15 +9,86 @@ from pathlib import Path
 from marvain_cli.config import ConfigError, save_config_dict
 
 import boto3
+from botocore.session import Session as BotocoreSession
 from botocore.exceptions import BotoCoreError, ClientError
 
 
 _REQUIRED_SOURCE_PARAMETERS = (
+    "OperationalDbSecretArn", "TapdbRuntimeSecretArn", "TapdbRuntimeUsername",
     "LiveKitUrl", "OpenAICredentialsSecretArn", "LiveKitCredentialsSecretArn",
     "AgentWorkerImageUri", "AgentWorkerVersion", "AgentWorkerHubDeviceTokenSecretArn",
     "AgentWorkerDesiredCount", "ArtifactCorsAllowedOrigins", "MarvainV4BindingsSecretArn", "OpenAIEmbedModel",
     "DotEventsMode", "DotEventsSecretArn",
 )
+
+
+def _require_operator(profile: str, region: str, *, target_region: str = "us-east-2") -> None:
+    """Select the operator by its explicit Identity Center account and role."""
+    if not profile or profile in {"lsmc", "default"} or region != target_region:
+        raise ConfigError(f"Select a named personal PlatformPowerUser SSO profile in {target_region}")
+    try:
+        config = BotocoreSession(profile=profile).get_scoped_config()
+    except BotoCoreError as exc:
+        raise ConfigError(f"Cannot load selected SSO profile {profile}") from exc
+    if config.get("sso_account_id") != "108782052779" or config.get("sso_role_name") != "PlatformPowerUser":
+        raise ConfigError("Select the PlatformPowerUser SSO role for Marvain account 108782052779")
+
+
+def _require_builder(profile: str, region: str) -> None:
+    """Use the dedicated instance role after the builder has identified itself via IMDS."""
+    if not profile or profile == "default" or region != "us-east-2":
+        raise ConfigError("An explicit EC2 builder profile and us-east-2 are required")
+    try:
+        config = BotocoreSession(profile=profile).get_scoped_config()
+    except BotoCoreError as exc:
+        raise ConfigError(f"Cannot load selected EC2 profile {profile}") from exc
+    builder_role = "arn:aws:iam::108782052779:role/marvain4-prod-release-prerequisites-builder-role"
+    if config.get("credential_source") != "Ec2InstanceMetadata" or config.get("role_arn") != builder_role:
+        raise ConfigError("Select the Marvain release builder's EC2 instance role profile")
+
+
+def room_dispatches(*, ctx: Any, room: str) -> dict[str, Any]:
+    """Read the provider's job assignments for one exact room, without participant metadata."""
+    import asyncio
+
+    from livekit import api
+
+    from marvain_cli.ops import _fetch_secret_json, aws_stack_outputs
+
+    if not room.strip():
+        raise ConfigError("An exact LiveKit room is required")
+    outputs = aws_stack_outputs(ctx, dry_run=False)
+    url, arn = outputs.get("LiveKitUrl"), outputs.get("LiveKitSecretArn")
+    if not url or not arn:
+        raise ConfigError("The stack must expose LiveKitUrl and LiveKitSecretArn")
+    credentials = _fetch_secret_json(arn, ctx.env.aws_profile, ctx.env.aws_region)
+    if not credentials.get("api_key") or not credentials.get("api_secret"):
+        raise ConfigError("The selected LiveKit credential is incomplete")
+
+    async def read_assignments() -> list[dict[str, Any]]:
+        async with api.LiveKitAPI(url, credentials["api_key"], credentials["api_secret"]) as client:
+            dispatches = await client.agent_dispatch.list_dispatch(room)
+            return [
+                {
+                    "agent_name": dispatch.agent_name,
+                    "dispatch_id": dispatch.id,
+                    "jobs": [
+                        {
+                            "job_id": job.id,
+                            "worker_id": job.state.worker_id,
+                            "status": api.JobStatus.Name(job.state.status),
+                            "has_error": bool(job.state.error),
+                        }
+                        for job in dispatch.state.jobs
+                    ],
+                }
+                for dispatch in dispatches
+            ]
+
+    try:
+        return {"room": room, "dispatches": asyncio.run(read_assignments())}
+    except api.TwirpError as exc:
+        raise ConfigError(f"LiveKit dispatch lookup failed ({exc.code})") from None
 
 
 def worker_logs(*, ctx: Any, since_minutes: int) -> dict[str, Any]:
@@ -42,8 +113,7 @@ def worker_logs(*, ctx: Any, since_minutes: int) -> dict[str, Any]:
 
 def inspect_target(*, profile: str, region: str, stack_name: str | None) -> dict[str, Any]:
     """Inspect only the selected account and region; never fetch secret values."""
-    if profile != "lsmc" or region != "us-east-2":
-        raise ValueError("This inspection requires explicit target profile lsmc and region us-east-2")
+    _require_operator(profile, region)
     try:
         session = boto3.Session(profile_name=profile, region_name=region)
     except BotoCoreError as exc:
@@ -188,8 +258,7 @@ def launch_builder(*, ctx: Any, public_key_path: str, ssh_cidr: str) -> dict[str
     """Create the explicitly selected, isolated builder prerequisites without rollback."""
     import ipaddress
 
-    if ctx.env.aws_profile != "lsmc" or ctx.env.aws_region != "us-east-2":
-        raise ConfigError("Builder target must explicitly be profile lsmc in us-east-2")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
     key_path = Path(public_key_path)
     if not key_path.is_absolute():
         raise ConfigError("public key path must be absolute")
@@ -253,10 +322,8 @@ def complete_target(*, ctx: Any, source_config: str, source_env: str, source_pro
     import json
     import secrets
 
-    if ctx.env.aws_profile != "lsmc" or ctx.env.aws_region != "us-east-2":
-        raise ConfigError("Target must explicitly be profile lsmc in us-east-2")
-    if source_profile != "lsmc" or source_region != "us-west-1":
-        raise ConfigError("Source must explicitly be profile lsmc in us-west-1")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    _require_operator(source_profile, source_region, target_region="us-west-1")
     if worker_desired_count not in (0, 1):
         raise ConfigError("worker desired count must be explicitly 0 or 1")
     source = source_inputs(source_config=source_config, source_env=source_env, source_profile=source_profile,
@@ -330,8 +397,6 @@ def publish_image(*, profile: str, region: str, repository_uri: str, release_ver
     import subprocess
     import urllib.request
 
-    if profile != "lsmc" or region != "us-east-2":
-        raise ConfigError("Image publication requires profile lsmc and region us-east-2")
     if platform.system() != "Linux":
         raise ConfigError("Container images may be built only on the selected Linux EC2 builder")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release_version):
@@ -356,6 +421,7 @@ def publish_image(*, profile: str, region: str, repository_uri: str, release_ver
         raise ConfigError("Selected EC2 builder identity is unavailable") from exc
     if identity.get("instanceId") != builder_instance_id or identity.get("region") != region:
         raise ConfigError("Current EC2 instance does not match the selected builder and region")
+    _require_builder(profile, region)
     dockerfile = {"worker":"apps/agent_worker/Dockerfile", "dot":"apps/dot_service/Dockerfile",
                   "recognition":"functions/recognition_voice/Dockerfile"}[image_kind]
     argument = "MARVAIN_WORKER_VERSION" if image_kind == "worker" else "MARVAIN_RELEASE_VERSION"
@@ -384,8 +450,7 @@ def publish_image(*, profile: str, region: str, repository_uri: str, release_ver
 
 def deploy_dot_disabled(*, ctx: Any) -> dict[str, str]:
     """Create the dedicated dot edge in explicitly disabled runtime mode."""
-    if ctx.env.aws_profile != "lsmc" or ctx.env.aws_region != "us-east-2":
-        raise ConfigError("Dot target must explicitly be profile lsmc in us-east-2")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
     deployment = ctx.env.raw.get("deployment")
     if not isinstance(deployment, dict) or not deployment.get("dot_repository_uri"):
         raise ConfigError("Dot repository receipt is required in the selected config")
@@ -397,7 +462,7 @@ def deploy_dot_disabled(*, ctx: Any) -> dict[str, str]:
                "PrivateSubnetBId": "MarvainPrivateSubnetBId", "EcsClusterName": "AgentWorkerClusterName",
                "AuroraSecurityGroupId": "MarvainAuroraSecurityGroupId", "AuroraEndpoint": "MarvainAuroraEndpoint",
                "AuroraPort": "MarvainAuroraPort", "AuroraDatabaseName": "MarvainAuroraDatabaseName",
-               "AuroraSecretArn": "MarvainAuroraSecretArn",
+               "AuroraClusterIdentifier": "MarvainAuroraClusterIdentifier",
                "SecretsEndpointSecurityGroupId": "MarvainSecretsEndpointSecurityGroupId"}
     missing = [name for name in mapping.values() if not outputs.get(name)]
     if missing:
@@ -429,8 +494,7 @@ def dot_status(*, ctx: Any) -> dict[str, Any]:
 
 def repair_builder_push(*, ctx: Any) -> dict[str, str]:
     """Submit the ECR push-permission repair without replacing builder inputs."""
-    if ctx.env.aws_profile != "lsmc" or ctx.env.aws_region != "us-east-2":
-        raise ConfigError("Builder target must explicitly be profile lsmc in us-east-2")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
     deployment = ctx.env.raw.get("deployment")
     if not isinstance(deployment, dict) or not deployment.get("prerequisite_stack_id"):
         raise ConfigError("selected config has no prerequisite stack receipt")
@@ -454,8 +518,8 @@ def publish_built_image(*, profile: str, region: str, repository_uri: str, relea
     import subprocess
     import urllib.request
 
-    if profile != "lsmc" or region != "us-east-2" or platform.system() != "Linux":
-        raise ConfigError("Publication requires profile lsmc on the selected Linux EC2 builder in us-east-2")
+    if platform.system() != "Linux":
+        raise ConfigError("Publication requires the selected Linux EC2 builder in us-east-2")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release_version):
         raise ConfigError("release_version must be an explicit numeric semver tag")
     if not re.fullmatch(r"[0-9]{12}\.dkr\.ecr\.us-east-2\.amazonaws\.com/[a-z0-9][a-z0-9._/-]*", repository_uri):
@@ -473,6 +537,7 @@ def publish_built_image(*, profile: str, region: str, repository_uri: str, relea
         raise ConfigError("Selected EC2 builder identity is unavailable") from exc
     if identity.get("instanceId") != builder_instance_id or identity.get("region") != region:
         raise ConfigError("Current EC2 instance does not match the selected builder and region")
+    _require_builder(profile, region)
     session = boto3.Session(profile_name=profile, region_name=region)
     entry = session.client("ecr").get_authorization_token(registryIds=[repository_uri.split(".", 1)[0]])["authorizationData"][0]
     username, password = base64.b64decode(entry["authorizationToken"]).decode("utf-8").split(":", 1)
@@ -492,8 +557,7 @@ def publish_built_image(*, profile: str, region: str, repository_uri: str, relea
 
 def create_bootstrap_network(*, ctx: Any) -> dict[str, str]:
     """Connect the selected builder to the selected Hub Aurora for TapDB setup."""
-    if ctx.env.aws_profile != "lsmc" or ctx.env.aws_region != "us-east-2":
-        raise ConfigError("Bootstrap network requires profile lsmc and region us-east-2")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
     deployment = ctx.env.raw.get("deployment")
     if not isinstance(deployment, dict) or not deployment.get("prerequisite_stack_id"):
         raise ConfigError("selected config has no prerequisite stack receipt")
@@ -509,7 +573,8 @@ def create_bootstrap_network(*, ctx: Any) -> dict[str, str]:
 
     hub = cloudformation.describe_stacks(StackName=hub_stack)["Stacks"][0]
     outputs = {item["OutputKey"]: item["OutputValue"] for item in hub.get("Outputs", [])}
-    for key in ("MarvainAuroraEndpoint", "MarvainAuroraPort", "MarvainAuroraDatabaseName", "MarvainAuroraSecretArn"):
+    for key in ("MarvainAuroraEndpoint", "MarvainAuroraPort", "MarvainAuroraDatabaseName", "MarvainAuroraSecretArn",
+                "MarvainTapdbRuntimeSecretArn", "MarvainTapdbRuntimeUsername", "MarvainAuroraClusterIdentifier"):
         if not outputs.get(key):
             raise ConfigError(f"Selected Hub stack lacks required output {key}")
     selected = {
@@ -521,6 +586,7 @@ def create_bootstrap_network(*, ctx: Any) -> dict[str, str]:
         "AuroraSecurityGroupId": resource(hub_stack, "DbSecurityGroup"),
         "BuilderRoleName": resource(builder_stack, "BuilderRole"),
         "AuroraSecretArn": outputs["MarvainAuroraSecretArn"],
+        "TapdbRuntimeSecretArn": outputs["MarvainTapdbRuntimeSecretArn"],
     }
     path = Path(__file__).resolve().parents[1] / "infrastructure" / "tapdb_bootstrap_network.yaml"
     name = f"{ctx.env.stack_name}-tapdb-bootstrap-network"
@@ -534,10 +600,43 @@ def create_bootstrap_network(*, ctx: Any) -> dict[str, str]:
     deployment["tapdb_bootstrap"] = {
         "host": outputs["MarvainAuroraEndpoint"], "port": outputs["MarvainAuroraPort"],
         "database": outputs["MarvainAuroraDatabaseName"], "secret_arn": outputs["MarvainAuroraSecretArn"],
+        "runtime_secret_arn": outputs["MarvainTapdbRuntimeSecretArn"],
+        "runtime_username": outputs["MarvainTapdbRuntimeUsername"],
+        "cluster_identifier": outputs["MarvainAuroraClusterIdentifier"],
         "builder_instance_id": deployment.get("builder_instance_id"),
     }
     save_config_dict(ctx.config_path, ctx.cfg)
     return {"stack_name": name, "stack_id": result["StackId"], "status": "create_submitted"}
+
+
+def update_bootstrap_access(
+    *, ctx: Any, runtime_secret_arn: str, execution_role_arn: str | None,
+) -> dict[str, str]:
+    """Update the registered bootstrap stack before applying a new Hub release."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    deployment = ctx.env.raw.get("deployment")
+    if not isinstance(deployment, dict) or not deployment.get("tapdb_bootstrap_network_stack_id"):
+        raise ConfigError("Selected config has no existing TapDB bootstrap network receipt")
+    if not re.fullmatch(r"arn:aws:secretsmanager:us-east-2:108782052779:secret:.+", runtime_secret_arn):
+        raise ConfigError("Select the Ohio Marvain runtime secret ARN")
+    stack_id = deployment["tapdb_bootstrap_network_stack_id"]
+    previous = (
+        "BuilderVpcId", "HubVpcId", "BuilderRouteTableId", "HubPrivateRouteTableId",
+        "BuilderSecurityGroupId", "AuroraSecurityGroupId", "BuilderRoleName", "AuroraSecretArn",
+    )
+    parameters = [{"ParameterKey": key, "UsePreviousValue": True} for key in previous]
+    parameters.append({"ParameterKey": "TapdbRuntimeSecretArn", "ParameterValue": runtime_secret_arn})
+    template = Path(__file__).resolve().parents[1] / "infrastructure" / "tapdb_bootstrap_network.yaml"
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    options = {"RoleARN": execution_role_arn} if execution_role_arn is not None else {}
+    try:
+        result = session.client("cloudformation").update_stack(
+            StackName=stack_id, TemplateBody=template.read_text(encoding="utf-8"),
+            Parameters=parameters, Capabilities=["CAPABILITY_NAMED_IAM"], **options,
+        )
+    except (ClientError, BotoCoreError) as exc:
+        raise ConfigError(f"TapDB bootstrap permission update failed: {exc}") from exc
+    return {"stack_id": result["StackId"], "status": "update_submitted"}
 
 
 def bootstrap_network_status(*, ctx: Any) -> dict[str, Any]:
@@ -556,20 +655,25 @@ def bootstrap_network_status(*, ctx: Any) -> dict[str, Any]:
 
 def initialize_canonical(*, profile: str, region: str, host: str, port: int, database: str,
                          secret_arn: str, builder_instance_id: str, registry_root: str,
-                         cluster_identifier: str, stage: str = "schema") -> dict[str, str]:
+                         cluster_identifier: str, runtime_secret_arn: str, runtime_username: str,
+                         stage: str = "schema", overwrite: bool = False, dot_tenant_id: str | None = None) -> dict[str, str]:
     """Run the explicitly selected TapDB owner initialization stage."""
-    if stage not in {"schema", "prefixes"}:
-        raise ConfigError("TapDB initialization stage must be schema or prefixes")
+    if stage not in {"schema", "seed"}:
+        raise ConfigError("TapDB initialization stage must be schema or seed")
+    if overwrite and stage != "seed":
+        raise ConfigError("--overwrite applies only to the seed stage")
     import json
     import os
     import platform
-    import tempfile
     import urllib.request
 
-    if profile != "lsmc" or region != "us-east-2" or platform.system() != "Linux":
-        raise ConfigError("TapDB initialization requires profile lsmc on the selected Linux EC2 builder in us-east-2")
-    if not re.fullmatch(r"arn:aws:secretsmanager:us-east-2:[0-9]{12}:secret:.+", secret_arn):
-        raise ConfigError("an explicit us-east-2 Aurora secret ARN is required")
+    if platform.system() != "Linux":
+        raise ConfigError("TapDB initialization requires the selected Linux EC2 builder in us-east-2")
+    if secret_arn == runtime_secret_arn or not all(
+        re.fullmatch(r"arn:aws:secretsmanager:us-east-2:[0-9]{12}:secret:.+", arn)
+        for arn in (secret_arn, runtime_secret_arn)
+    ):
+        raise ConfigError("Distinct operator and runtime us-east-2 Aurora secret ARNs are required")
     root = Path(registry_root)
     if not root.is_absolute():
         raise ConfigError("registry_root must be the absolute path to the selected release template directory")
@@ -586,53 +690,67 @@ def initialize_canonical(*, profile: str, region: str, host: str, port: int, dat
         raise ConfigError("Selected EC2 builder identity is unavailable") from exc
     if identity.get("instanceId") != builder_instance_id or identity.get("region") != region:
         raise ConfigError("Current EC2 instance does not match the selected builder and region")
+    _require_builder(profile, region)
     session = boto3.Session(profile_name=profile, region_name=region)
-    secret = session.client("secretsmanager").get_secret_value(SecretId=secret_arn)
-    try:
-        credential = json.loads(secret["SecretString"])
-        username, password = credential["username"], credential["password"]
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ConfigError("Aurora secret lacks the required database credentials") from exc
-    from daylily_tapdb.cli import DEFAULT_UI_PORT
-    config = {"meta": {"config_version": 4, "client_id": "marvain", "database_name": database, "owner_repo_name": "marvain",
-                       "domain_registry_path": str(root / "domain_code_registry.json"),
-                       "prefix_ownership_registry_path": str(root / "prefix_ownership_registry.json")},
-              "safety": {"safety_tier": "production", "destructive_operations": "blocked"},
-              "target": {"engine_type": "aurora", "host": host, "port": port, "ui_port": DEFAULT_UI_PORT,
-                         "database": database, "schema_name": "public", "user": username, "region": region,
-                         "aws_profile": profile, "iam_auth": "false", "secret_arn": secret_arn,
-                         "cluster_identifier": cluster_identifier, "ssl": "true", "domain_code": "V"}}
-    env = os.environ.copy()
-    env.update({"AWS_PROFILE": profile, "AWS_REGION": region, "AWS_DEFAULT_REGION": region})
-    with tempfile.TemporaryDirectory(prefix="marvain-tapdb-owner-") as directory:
-        path = Path(directory) / "tapdb-config.json"
-        path.write_text(json.dumps(config), encoding="utf-8")
-        path.chmod(0o600)
-        from agent_hub import semantic_tapdb
-        previous = {key: os.environ.get(key) for key in ("AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION")}
-        try:
-            os.environ.update({key: env[key] for key in previous})
-            if stage == "schema":
-                semantic_tapdb.initialize_aurora_schema(config_path=path, host=host, port=port, username=username,
-                                                         password=password, database=database, region=region)
-            else:
-                semantic_tapdb.initialize_aurora_prefixes(config_path=path)
-        except RuntimeError as exc:
-            raise ConfigError(str(exc)) from exc
-        finally:
-            for key, value in previous.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-    return {"status": "schema_initialized" if stage == "schema" else "prefixes_initialized",
-            "database": database, "builder_instance_id": builder_instance_id}
+    from uuid import UUID
 
+    from agent_hub import semantic_tapdb
+
+    secrets = session.client("secretsmanager")
+    try:
+        operator = json.loads(secrets.get_secret_value(SecretId=secret_arn)["SecretString"])
+        runtime = json.loads(secrets.get_secret_value(SecretId=runtime_secret_arn)["SecretString"])
+        username = operator["username"]
+        secret_username = runtime["username"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConfigError("Aurora secrets must specify operator and runtime usernames") from exc
+    if not runtime_username or secret_username != runtime_username or username == runtime_username:
+        raise ConfigError("TapDB runtime credential must match the selected username and differ from the operator")
+    try:
+        additional_tenants = [str(UUID(dot_tenant_id))] if dot_tenant_id is not None else []
+    except ValueError as exc:
+        raise ConfigError("--dot-tenant-id must be the configured Dot agent UUID") from exc
+    config = {
+        "meta": {
+            "config_version": 4, "client_id": "marvain", "database_name": database, "owner_repo_name": "marvain",
+            "issuance_profile": semantic_tapdb.MARVAIN_TAPDB_ISSUANCE_PROFILE,
+            "domain_registry_path": str(root / "domain_code_registry.json"),
+            "prefix_ownership_registry_path": str(root / "prefix_ownership_registry.json"),
+        },
+        "safety": {"safety_tier": "production", "destructive_operations": "blocked"},
+        "target": {
+            "engine_type": "aurora", "host": host, "port": port, "ui_port": semantic_tapdb.tapdb_ui_port(),
+            "database": database, "schema_name": "public", "user": runtime_username, "region": region,
+            "aws_profile": profile, "iam_auth": "false", "secret_arn": runtime_secret_arn,
+            "operator": {"user": username, "iam_auth": False, "secret_arn": secret_arn},
+            "cluster_identifier": cluster_identifier, "ssl": "true", "domain_code": "V",
+            "sslrootcert": str(semantic_tapdb.MARVAIN_TAPDB_CA_BUNDLE),
+            "allow_global_claims": True, "additional_tenant_ids": additional_tenants,
+        },
+    }
+    # TapDB binds the runtime login to the exact resolved config path at schema apply.
+    # Use the hosted identity on the selected Linux builder, without replacing a live file.
+    path = semantic_tapdb.MARVAIN_TAPDB_HOSTED_CONFIG
+    descriptor = os.open(path, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(config, output)
+        if stage == "schema":
+            semantic_tapdb.initialize_aurora_schema(config_path=path)
+        else:
+            semantic_tapdb.seed_aurora_templates(config_path=path, template_dir=root, overwrite=overwrite)
+    except (RuntimeError, ValueError) as exc:
+        raise ConfigError(str(exc)) from exc
+    finally:
+        path.unlink()
+    status = {"schema": "schema_initialized", "seed": "templates_seeded"}
+    return {"status": status[stage], "database": database, "builder_instance_id": builder_instance_id}
 
 def prepare_google_auth(*, ctx: Any, source_secret_arn: str | None, credentials_file: str | None) -> dict[str, str]:
     """Import one explicitly selected source of Google OAuth credentials."""
-    if (ctx.env.aws_profile, ctx.env.aws_region, ctx.env.stack_name) != ("lsmc", "us-east-2", "marvain4-prod"):
-        raise ConfigError("Google auth preparation requires lsmc/us-east-2 and stack marvain4-prod")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    if ctx.env.stack_name != "marvain4-prod":
+        raise ConfigError("Google auth preparation requires stack marvain4-prod")
     if bool(source_secret_arn) == bool(credentials_file):
         raise ConfigError("select exactly one of --source-secret-arn or --credentials-file")
     session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
@@ -677,8 +795,9 @@ def prepare_google_auth(*, ctx: Any, source_secret_arn: str | None, credentials_
 
 def google_auth_status(*, ctx: Any, source_secret_arn: str | None = None) -> dict[str, Any]:
     """Inspect the selected Cognito and Google secret configuration without exposing values."""
-    if (ctx.env.aws_profile, ctx.env.aws_region, ctx.env.stack_name) != ("lsmc", "us-east-2", "marvain4-prod"):
-        raise ConfigError("Google auth inspection requires lsmc/us-east-2 and stack marvain4-prod")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    if ctx.env.stack_name != "marvain4-prod":
+        raise ConfigError("Google auth inspection requires stack marvain4-prod")
     session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
     stack = session.client("cloudformation").describe_stacks(StackName=ctx.env.stack_name)["Stacks"][0]
     outputs = {item["OutputKey"]: item["OutputValue"] for item in stack.get("Outputs", [])}
@@ -803,8 +922,7 @@ def set_database_schedule(*, ctx: Any, logical_id: str, enabled: bool) -> dict[s
 
 def start_builder(*, ctx: Any) -> dict[str, str]:
     """Request a normal start of the selected dedicated builder instance."""
-    if ctx.env.aws_profile != "lsmc" or ctx.env.aws_region != "us-east-2":
-        raise ConfigError("Builder target must explicitly be profile lsmc in us-east-2")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
     deployment = ctx.env.raw.get("deployment")
     if not isinstance(deployment, dict) or not deployment.get("builder_instance_id"):
         raise ConfigError("selected config has no builder instance receipt")
@@ -818,8 +936,7 @@ def start_builder(*, ctx: Any) -> dict[str, str]:
 
 def stop_builder(*, ctx: Any) -> dict[str, str]:
     """Request a normal stop of the selected dedicated builder instance."""
-    if ctx.env.aws_profile != "lsmc" or ctx.env.aws_region != "us-east-2":
-        raise ConfigError("Builder target must explicitly be profile lsmc in us-east-2")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
     deployment = ctx.env.raw.get("deployment")
     if not isinstance(deployment, dict) or not deployment.get("builder_instance_id"):
         raise ConfigError("selected config has no builder instance receipt")
@@ -833,8 +950,7 @@ def stop_builder(*, ctx: Any) -> dict[str, str]:
 
 def builder_power_state(*, ctx: Any) -> dict[str, str]:
     """Read lifecycle state for the selected dedicated builder instance."""
-    if ctx.env.aws_profile != "lsmc" or ctx.env.aws_region != "us-east-2":
-        raise ConfigError("Builder target must explicitly be profile lsmc in us-east-2")
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
     deployment = ctx.env.raw.get("deployment")
     if not isinstance(deployment, dict) or not deployment.get("builder_instance_id"):
         raise ConfigError("selected config has no builder instance receipt")

@@ -77,7 +77,7 @@ def test_semantic_tapdb_uses_existing_tapdb_bloom_patterns() -> None:
         "TemplateManager",
         "InstanceFactory",
         "find_object_by_euid",
-        "build_graph_payload",
+        "build_graph_v2_payload",
         "query_objects",
     )
     missing = [token for token in required if token not in text]

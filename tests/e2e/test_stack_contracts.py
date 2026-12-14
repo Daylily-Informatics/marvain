@@ -50,7 +50,9 @@ def cfg() -> dict[str, str]:
 
 @pytest.fixture(scope="session")
 def user_access_token(cfg: dict[str, str]) -> str:
-    admin = CognitoAdminClient(region=cfg["region"], app_client_id=cfg["client_id"])
+    admin = CognitoAdminClient(
+        region=cfg["region"], app_client_id=cfg["client_id"], aws_profile=os.environ["AWS_PROFILE"]
+    )
     resp = admin.cognito.initiate_auth(
         AuthFlow="USER_PASSWORD_AUTH",
         ClientId=cfg["client_id"],

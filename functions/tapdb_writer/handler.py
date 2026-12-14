@@ -17,7 +17,7 @@ from agent_hub.semantic_outbox import (
 )
 from agent_hub.semantic_tapdb import (
     EXTERNAL_REFERENCE_TEMPLATE, TEMPLATE_CODES, DaylilyTapdbSemanticStore, GraphLinkWrite, GraphObjectRef, GraphObjectWrite,
-    validate_marvain_template_pack,
+    validate_marvain_template_pack, write_hosted_tapdb_runtime_config,
 )
 from daylily_tapdb.outbox.inbox import mark_inbox_processed, mark_inbox_processing, receive_message
 from sqlalchemy import text
@@ -43,9 +43,8 @@ class SemanticEnvelope:
 BatchDispatch = Callable[[dict[str, Any]], dict[str, Any]]
 
 
-def _store() -> DaylilyTapdbSemanticStore:
-    return DaylilyTapdbSemanticStore.from_environment()
-
+def _store(operation_id: uuid.UUID) -> DaylilyTapdbSemanticStore:
+    return DaylilyTapdbSemanticStore.from_environment(service="marvain.tapdb_writer", operation_id=str(operation_id))
 
 def _json_body(record: Mapping[str, Any]) -> dict[str, Any]:
     if "body" not in record:
@@ -133,38 +132,19 @@ def _record_semantic_in_session(
     session.flush()
 
     reference = envelope.reference
-    external_reference = store.factory.create_instance(
-        session,
-        template_code=EXTERNAL_REFERENCE_TEMPLATE,
-        name=f"{reference.system}:{reference.foreign_uid}",
-        properties={
-            **reference.to_payload(),
-            "root_euid": reference.foreign_uid,
-            "href": "",
-            "external_identifier": {
-                "system": reference.system,
-                "target_euid": reference.foreign_uid,
-                "href": None,
-                "base_url": None,
-                "graph_data_path": None,
-                "object_detail_path_template": None,
-                "auth_mode": "none",
-            },
-        },
-        create_children=False,
-    )
-    lineage = store.factory.link_instances(
-        session,
-        instance,
-        external_reference,
-        relationship_type=EXTERNAL_REFERENCE_RELATIONSHIP,
+    attachment = store.attach_external_reference(
+        session, instance,
+        properties={**reference.to_payload(), "external_identifier": {
+            "system": reference.system, "target_euid": reference.foreign_uid,
+        }},
+        lifecycle_state="recorded", relationship_type=EXTERNAL_REFERENCE_RELATIONSHIP,
     )
     return {
         "ok": True,
         "semantic_id": str(instance.euid),
         "template_code": template_code,
-        "external_reference_id": str(external_reference.euid),
-        "lineage_id": str(lineage.euid),
+        "external_reference_id": str(attachment.reference.euid),
+        "lineage_id": str(attachment.lineage.euid),
     }
 
 
@@ -362,7 +342,7 @@ def _handoff_event_transport(
 
 def _dispatch_idempotent(payload: dict[str, Any]) -> dict[str, Any]:
     envelope = _semantic_envelope(payload)
-    store = _store()
+    store = _store(envelope.idempotency_key)
     event_transport = _handoff_event_transport(store, envelope)
     try:
         with store.connection.session_scope(commit=True) as session:
@@ -431,19 +411,6 @@ def _dispatch(payload: dict[str, Any]) -> dict[str, Any]:
     if action == "validate_templates":
         result = validate_marvain_template_pack()
         return {"ok": not result.issues, "templates_loaded": result.templates_loaded, "issues": result.issues}
-    if action == "seed_templates":
-        overwrite = payload.get("overwrite")
-        if not isinstance(overwrite, bool):
-            raise ValueError("seed_templates requires a boolean overwrite field")
-        summary = _store().seed_templates(overwrite=overwrite)
-        return {
-            "ok": True,
-            "templates_loaded": summary.templates_loaded,
-            "inserted": summary.inserted,
-            "updated": summary.updated,
-            "skipped": summary.skipped,
-            "prefixes_ensured": summary.prefixes_ensured,
-        }
     return _dispatch_idempotent(payload)
 
 
@@ -477,6 +444,8 @@ def process_sqs_batch(
 
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     del context
+    if event.get("action") != "validate_templates":
+        write_hosted_tapdb_runtime_config()
     if "Records" not in event:
         try:
             return _dispatch(event)

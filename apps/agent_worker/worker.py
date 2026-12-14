@@ -29,6 +29,7 @@ from uuid import uuid4
 import requests
 from agent_hub.livekit_tokens import (
     LiveKitMessageValidationError,
+    livekit_agent_name,
     validate_livekit_message_freshness,
     validate_livekit_sender_session,
 )
@@ -1378,7 +1379,7 @@ def _resolve_persona(*, agent_id: str | None, space_id: str, session_id: str | N
 
 
 # Agent name for explicit dispatch - must match the name in tokens minted by Hub API
-AGENT_NAME = "forge"
+AGENT_NAME = livekit_agent_name()
 
 server = AgentServer()
 

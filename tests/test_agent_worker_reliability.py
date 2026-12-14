@@ -29,7 +29,8 @@ def _load_agent_worker_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    with mock.patch.dict(os.environ, {"LIVEKIT_AGENT_NAME": "forge"}):
+        spec.loader.exec_module(mod)
     return mod
 
 
@@ -713,9 +714,10 @@ def test_dispatch_metadata_requires_participant_bound_session_identity() -> None
         )
 
 
-def test_join_token_binds_dispatch_metadata_to_token_participant() -> None:
+def test_join_token_binds_dispatch_metadata_to_token_participant(monkeypatch) -> None:
     from agent_hub.livekit_tokens import mint_livekit_join_token
 
+    monkeypatch.setenv("LIVEKIT_AGENT_NAME", "test-responder")
     token = mint_livekit_join_token(
         api_key="test-key",
         api_secret="a-secret-long-enough-for-hs256-signing-tests",

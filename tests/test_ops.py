@@ -16,8 +16,7 @@ from marvain_cli.ops import (
     GUI_PID_FILENAME,
     MARVAIN_PROJECT_TAG,
     Ctx,
-    _cluster_identifier_from_arn,
-    _ensure_tapdb_runtime_config,
+    _tapdb_runtime_config,
     _get_gui_log_file,
     _get_gui_pid_file,
     _get_user_pool_id,
@@ -56,7 +55,14 @@ class TestOps(unittest.TestCase):
                 "template": "template.yaml",
                 "s3_bucket": "marvain-test-packaging-bucket",
                 "capabilities": ["CAPABILITY_IAM"],
-                "parameter_overrides": parameter_overrides,
+                "parameter_overrides": {
+                    "OperationalDbSecretArn": "arn:aws:secretsmanager:us-west-1:123456789012:secret:operational",
+                    "TapdbRuntimeSecretArn": "arn:aws:secretsmanager:us-west-1:123456789012:secret:tapdb",
+                    "TapdbRuntimeUsername": "test_runtime",
+                    "RecognitionImageUri": "123456789012.dkr.ecr.us-west-1.amazonaws.com/recognition@sha256:" + "b" * 64,
+                    "RecognitionAgentId": "test-agent",
+                    **parameter_overrides,
+                },
             }
         }
         return Ctx(
@@ -918,7 +924,9 @@ class TestGuiLifecycle(unittest.TestCase):
             cfg={
                 "envs": {
                     "dev": {
-                        "sam": {"parameter_overrides": {"PlannerModel": "gpt-4.1-mini"}},
+                        "sam": {"parameter_overrides": {
+                            "PlannerModel": "gpt-4.1-mini", "AuthAllowedEmailDomains": "example.test",
+                        }},
                         "resources": {
                             "DbClusterArn": "arn:aws:rds:us-east-1:123456789012:cluster:test",
                             "DbSecretArn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:test",
@@ -926,6 +934,9 @@ class TestGuiLifecycle(unittest.TestCase):
                             "CognitoUserPoolId": "us-east-1_test",
                             "CognitoAppClientId": "testclientid",
                             "CognitoDomain": "test.auth.us-east-1.amazoncognito.com",
+                            "OAuthTransactionsTableName": "test-oauth-transactions",
+                            "LiveKitUrl": "wss://livekit.example.test",
+                            "LiveKitAgentName": "test-agent",
                             "SessionSecretArn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:session",
                             "OpenAISecretArn": OPENAI_SECRET_ARN,
                         },
@@ -947,37 +958,13 @@ class TestGuiLifecycle(unittest.TestCase):
         self.assertEqual(log_file.name, GUI_LOG_FILENAME)
         self.assertTrue(log_file.parent.exists())
 
-    def test_cluster_identifier_from_arn_extracts_cluster_name(self) -> None:
-        ident = _cluster_identifier_from_arn("arn:aws:rds:us-east-1:123456789012:cluster:marvain-dev")
-        self.assertEqual(ident, "marvain-dev")
-
-    def test_ensure_tapdb_runtime_config_writes_config_from_stack_resources(self) -> None:
-        ctx = self._make_ctx()
-        resources = ctx.cfg["envs"]["dev"]["resources"]
-        with (
-            tempfile.TemporaryDirectory() as td,
-            mock.patch.dict(
-                "os.environ",
-                {"XDG_CONFIG_HOME": td, "MARVAIN_TAPDB_CONFIG_PATH": "", "TAPDB_CONFIG_PATH": ""},
-                clear=False,
-            ),
-            mock.patch(
-                "marvain_cli.ops.run_json",
-                return_value={"DBClusters": [{"Endpoint": "db.example.com", "Port": 5432}]},
-            ) as run_json_mock,
-        ):
-            path = _ensure_tapdb_runtime_config(ctx, resources=resources)
-
-            self.assertIsNotNone(path)
-            assert path is not None
-            self.assertTrue(path.exists())
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            text = path.read_text(encoding="utf-8")
-            self.assertIn("engine_type: aurora", text)
-            self.assertIn("host: db.example.com", text)
-            self.assertIn("secret_arn:", text)
-            self.assertIn("domain_code: V", text)
-            run_json_mock.assert_called_once()
+    def test_tapdb_runtime_config_requires_an_explicit_local_binding(self) -> None:
+        with mock.patch.dict(os.environ, MARVAIN_TAPDB_CONFIG_PATH=""):
+            with self.assertRaisesRegex(ConfigError, "MARVAIN_TAPDB_CONFIG_PATH"):
+                _tapdb_runtime_config()
+        with tempfile.NamedTemporaryFile() as config:
+            with mock.patch.dict(os.environ, MARVAIN_TAPDB_CONFIG_PATH=config.name):
+                self.assertEqual(_tapdb_runtime_config(), Path(config.name).resolve())
 
     def test_write_and_read_pid_file(self) -> None:
         """Test PID file write/read/remove cycle."""
@@ -1060,9 +1047,11 @@ class TestGuiLifecycle(unittest.TestCase):
             mock.patch("marvain_cli.ops._is_port_in_use", return_value=False),
             mock.patch("marvain_cli.ops._eprint", side_effect=lambda m: emitted.append(m)),
             mock.patch("pathlib.Path.exists", return_value=True),
-            mock.patch("marvain_cli.ops._ensure_tapdb_runtime_config", return_value=None),
+            mock.patch("marvain_cli.ops._tapdb_runtime_config", return_value=Path("/test-tapdb.json")),
             mock.patch("marvain_cli.ops._fetch_secret_json", return_value={"api_key": "test-openai-key"}),
-            mock.patch.dict(os.environ, {"SESSION_SECRET_KEY": "", "SESSION_SECRET_ARN": ""}),
+            mock.patch.dict(os.environ, {
+                "SESSION_SECRET_KEY": "", "SESSION_SECRET_ARN": "", "PUBLIC_BASE_URL": "https://testserver",
+            }),
         ):
             rc = gui_start(ctx, dry_run=False, host=GUI_DEFAULT_HOST, port=GUI_DEFAULT_PORT, reload=True, https=False)
 
@@ -1076,8 +1065,9 @@ class TestGuiLifecycle(unittest.TestCase):
         with (
             mock.patch("marvain_cli.ops._conda_preflight", return_value=0),
             mock.patch("marvain_cli.ops._is_port_in_use", return_value=False),
-            mock.patch("marvain_cli.ops._ensure_tapdb_runtime_config", return_value=None),
+            mock.patch("marvain_cli.ops._tapdb_runtime_config", return_value=Path("/test-tapdb.json")),
             mock.patch("marvain_cli.ops._fetch_secret_json", return_value={"api_key": "test-openai-key"}),
+            mock.patch.dict(os.environ, {"PUBLIC_BASE_URL": "https://testserver"}),
             mock.patch("marvain_cli.ops.subprocess.Popen", return_value=process) as popen,
             mock.patch("marvain_cli.ops._write_pid_file"),
             mock.patch("builtins.open", mock.mock_open()),

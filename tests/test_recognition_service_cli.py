@@ -133,6 +133,5 @@ def test_root_cli_registers_recognition_controls(monkeypatch: pytest.MonkeyPatch
     result = invoke(cli.build_app(), ["--dry-run", "recognition", "start"], prog_name="marvain")
 
     assert result.exit_code == 0, result.output
-    assert '"action": "start"' not in result.output
-    assert '"command"' in result.output
-    assert "marvain-recognition.service" in result.output
+    assert "Dry-run plan" in result.stdout
+    assert "command: ['/usr/bin/sudo', '/usr/bin/systemctl', 'start', 'marvain-recognition.service']" in result.stdout

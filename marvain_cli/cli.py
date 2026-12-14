@@ -6,8 +6,8 @@ from pathlib import Path
 
 from cli_core_yo.app import create_app as _create_app
 from cli_core_yo.app import run
+from cli_core_yo.runtime import get_context
 from cli_core_yo.spec import (
-    BackendDetectSpec,
     BackendValidationSpec,
     CliSpec,
     ContextOptionSpec,
@@ -15,42 +15,42 @@ from cli_core_yo.spec import (
     ExecutionBackendSpec,
     InvocationContextSpec,
     PluginSpec,
-    PolicySpec,
     PrereqSpec,
     RuntimeSpec,
     XdgSpec,
 )
 
-from marvain_cli._registry_v2 import MARVAIN_AWS_TAG, MARVAIN_RUNTIME_TAG, MARVAIN_SAM_TAG
+from marvain_cli._registry import MARVAIN_AWS_TAG, MARVAIN_RUNTIME_TAG, MARVAIN_SAM_TAG
 from marvain_cli.config import ConfigError, find_config_path, load_config_dict, resolve_env
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _marvain_info_hook() -> list[tuple[str, str]]:
+    selected = get_context().invocation
     rows: list[tuple[str, str]] = [
         ("Project Root", str(PROJECT_ROOT)),
         ("Conda Env", os.environ.get("CONDA_DEFAULT_ENV", "(not set)")),
-        ("AWS Profile", os.environ.get("AWS_PROFILE", "(not set)")),
-        ("AWS Region", os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "(not set)"),
     ]
     try:
-        config_path = find_config_path(None)
+        config_path = find_config_path(selected.get("config_path"))
         if config_path is None:
             rows.append(("Marvain Config", "(not found)"))
             return rows
         cfg = load_config_dict(config_path)
         env = resolve_env(
             cfg,
-            env=None,
-            profile_override=None,
-            region_override=None,
-            stack_override=None,
+            env=selected.get("env"),
+            profile_override=selected.get("profile"),
+            region_override=selected.get("region"),
+            stack_override=selected.get("stack"),
         )
         rows.extend(
             [
                 ("Marvain Config", str(config_path)),
                 ("Marvain Env", env.env),
+                ("AWS Profile", env.aws_profile),
+                ("AWS Region", env.aws_region),
                 ("Stack", env.stack_name),
             ]
         )
@@ -65,30 +65,28 @@ spec = CliSpec(
     dist_name="marvain",
     root_help="Marvain repository CLI.",
     xdg=XdgSpec(app_dir_name="marvain"),
-    policy=PolicySpec(),
     env=EnvSpec(
         active_env_var="MARVAIN_ACTIVE",
         project_root_env_var="MARVAIN_REPO_ROOT",
         activate_script_name="./activate",
         deactivate_script_name="conda deactivate",
-        status_fields=["CONDA_DEFAULT_ENV", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION"],
+        status_fields=("CONDA_DEFAULT_ENV", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION"),
         allow_reset=False,
         preferred_backend="marvain-conda",
     ),
     runtime=RuntimeSpec(
-        supported_backends=[
+        supported_backends=(
             ExecutionBackendSpec(
                 name="marvain-conda",
                 kind="conda",
                 entry_guidance="source ./activate",
-                detect=BackendDetectSpec(env_vars=("CONDA_PREFIX",)),
                 validation=BackendValidationSpec(env_vars=("CONDA_PREFIX",)),
-            )
-        ],
+            ),
+        ),
         default_backend="marvain-conda",
         guard_mode="enforced",
         allow_skip_check=False,
-        prereqs=[
+        prereqs=(
             PrereqSpec(
                 key="marvain-active-env",
                 kind="env_var",
@@ -148,10 +146,10 @@ spec = CliSpec(
                 success_message="AWS SAM CLI is available.",
                 failure_message="AWS SAM CLI is required for this command.",
             ),
-        ],
+        ),
     ),
     context=InvocationContextSpec(
-        options=[
+        options=(
             ContextOptionSpec(
                 name="config_path",
                 option_flags=("--config",),
@@ -164,10 +162,10 @@ spec = CliSpec(
             ),
             ContextOptionSpec(name="region", option_flags=("--region",), value_type="str", help="AWS region override"),
             ContextOptionSpec(name="stack", option_flags=("--stack",), value_type="str", help="Stack name override"),
-        ]
+        )
     ),
-    plugins=PluginSpec(explicit=["marvain_cli.commands.register"]),
-    info_hooks=[_marvain_info_hook],
+    plugins=PluginSpec(explicit=("marvain_cli.commands.register",)),
+    info_hooks=(_marvain_info_hook,),
 )
 
 

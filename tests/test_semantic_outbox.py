@@ -45,7 +45,7 @@ def _database_with_returned_row() -> FakeDatabase:
     key = semantic_idempotency_key(
         reference,
         operation="record",
-        target=semantic_record_target("MVN/event/sensor/1.0/"),
+        target=semantic_record_target("marvain/event/sensor/1.0/"),
     )
     return FakeDatabase(
         [
@@ -69,17 +69,17 @@ def test_idempotency_key_is_stable_uuid_derived_from_persisted_reference() -> No
     first = semantic_idempotency_key(
         reference,
         operation="record",
-        target=semantic_record_target("MVN/event/sensor/1.0/"),
+        target=semantic_record_target("marvain/event/sensor/1.0/"),
     )
     second = semantic_idempotency_key(
         PersistedExternalReference.from_payload(reference.to_payload()),
         operation="record",
-        target=semantic_record_target("MVN/event/sensor/1.0"),
+        target=semantic_record_target("marvain/event/sensor/1.0"),
     )
     other_target = semantic_idempotency_key(
         reference,
         operation="record",
-        target=semantic_record_target("MVN/event/transcript/1.0/"),
+        target=semantic_record_target("marvain/event/transcript/1.0/"),
     )
 
     assert first == second
@@ -109,7 +109,7 @@ def test_enqueue_semantic_record_uses_callers_transaction_and_agent_scope() -> N
         agent_id=AGENT_ID,
         source_table="events",
         source_id=SOURCE_ID,
-        target_template_code="MVN/event/sensor/1.0/",
+        target_template_code="marvain/event/sensor/1.0/",
         name=f"event:{SOURCE_ID}",
         lifecycle_state="recorded",
         properties={"event_id": SOURCE_ID, "event_type": "sensor"},
@@ -149,7 +149,7 @@ def test_enqueue_semantic_record_requires_existing_source_transaction() -> None:
             agent_id=AGENT_ID,
             source_table="events",
             source_id=SOURCE_ID,
-            target_template_code="MVN/event/sensor/1.0/",
+            target_template_code="marvain/event/sensor/1.0/",
             name="event",
             lifecycle_state="recorded",
             properties={},
@@ -168,7 +168,7 @@ def test_enqueue_semantic_record_rejects_cross_agent_properties() -> None:
             agent_id=AGENT_ID,
             source_table="events",
             source_id=SOURCE_ID,
-            target_template_code="MVN/event/sensor/1.0/",
+            target_template_code="marvain/event/sensor/1.0/",
             name="event",
             lifecycle_state="recorded",
             properties={"agent_id": "55555555-5555-4555-8555-555555555555"},
@@ -187,7 +187,7 @@ def test_enqueue_semantic_record_rejects_payload_conflict() -> None:
             agent_id=AGENT_ID,
             source_table="events",
             source_id=SOURCE_ID,
-            target_template_code="MVN/event/sensor/1.0/",
+            target_template_code="marvain/event/sensor/1.0/",
             name="event",
             lifecycle_state="recorded",
             properties={},

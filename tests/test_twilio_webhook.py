@@ -40,15 +40,15 @@ def _load_hub_api_app_module():
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
     os.environ.setdefault("ENVIRONMENT", "test")
-    os.environ.setdefault("HTTPS_ENABLED", "false")
-    os.environ.setdefault("SESSION_SECRET_KEY", "test-session-secret")
 
     api_app_py = repo_root / "functions" / "hub_api" / "api_app.py"
     spec = importlib.util.spec_from_file_location("hub_api_api_app_for_tests_twilio", api_app_py)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(mod)
     return mod
 

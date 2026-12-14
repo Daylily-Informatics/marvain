@@ -12,6 +12,7 @@ from agent_hub.dot_bridge.auth import DotAuthenticationError, DotOAuthConfig, Do
 from agent_hub.dot_bridge.delivery import CallbackError
 from agent_hub.dot_bridge.service import DotBridge
 from anyio import to_thread
+from daylily_auth_cognito.errors import Unavailable
 from mcp.server import MCPServer
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.extension import Extension, MethodBinding
@@ -82,6 +83,8 @@ class _DotEventsExtension(Extension):
 
         try:
             return await to_thread.run_sync(run)
+        except Unavailable as exc:
+            raise MCPError(code=-32603, message="Authentication unavailable") from exc
         except CallbackError as exc:
             raise MCPError(code=-32015, message="CallbackEndpointError", data={"reason": exc.reason}) from exc
         except PermissionError as exc:
@@ -172,6 +175,8 @@ def create_dot_mcp_app(
 
         try:
             result = await to_thread.run_sync(run)
+        except Unavailable:
+            return _error("Authentication unavailable. Please try again later.")
         except DotAuthenticationError as exc:
             challenge = f'Bearer resource_metadata="{config.metadata_uri}", scope="{scope}"'
             if authorization:

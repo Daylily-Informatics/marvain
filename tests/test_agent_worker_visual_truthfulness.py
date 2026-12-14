@@ -22,7 +22,8 @@ def _load_agent_worker_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    with mock.patch.dict(os.environ, {"LIVEKIT_AGENT_NAME": "forge"}):
+        spec.loader.exec_module(mod)
     return mod
 
 

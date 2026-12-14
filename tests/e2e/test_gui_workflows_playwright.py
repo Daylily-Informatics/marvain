@@ -365,7 +365,7 @@ class _FakeS3:
 def _load_hub_app_module():
     shared = ROOT / "layers" / "shared" / "python"
     hub_api_dir = ROOT / "functions" / "hub_api"
-    for path in (shared, hub_api_dir):
+    for path in (shared, hub_api_dir, ROOT / "tests"):
         if str(path) not in sys.path:
             sys.path.insert(0, str(path))
 
@@ -376,8 +376,6 @@ def _load_hub_app_module():
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
     os.environ.setdefault("ENVIRONMENT", "test")
-    os.environ.setdefault("HTTPS_ENABLED", "false")
-    os.environ.setdefault("SESSION_SECRET_KEY", "test-session-secret")
 
     for mod_name in ("api_app", "hub_api_app_playwright_workflows"):
         sys.modules.pop(mod_name, None)
@@ -389,7 +387,9 @@ def _load_hub_app_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(mod)
     return mod
 

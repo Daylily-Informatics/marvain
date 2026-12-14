@@ -14,10 +14,6 @@ from livekit.api import (
     VideoGrants,
 )
 
-# Agent name for explicit dispatch - must match the name in the worker's
-# @server.rtc_session(agent_name=...) decorator
-AGENT_NAME = os.getenv("LIVEKIT_AGENT_NAME", "forge")
-
 
 class LiveKitMessageValidationError(ValueError):
     """Raised when a LiveKit data message cannot be tied to its session and sender."""
@@ -39,6 +35,11 @@ def _require_text(value: object, field_name: str) -> str:
     if not text:
         raise LiveKitMessageValidationError(f"missing_{field_name}", f"{field_name} is required")
     return text
+
+
+def livekit_agent_name() -> str:
+    """Use the same deployment-scoped dispatch name for token minting and registration."""
+    return _require_text(os.getenv("LIVEKIT_AGENT_NAME"), "LIVEKIT_AGENT_NAME")
 
 
 def parse_livekit_timestamp(value: object, *, field_name: str) -> datetime:
@@ -188,14 +189,13 @@ def mint_livekit_join_token(
         can_subscribe: Whether participant can subscribe to remote tracks.
         can_publish_data: Whether participant can publish data messages.
         room_create: Whether participant can create the room if it doesn't exist.
-        agent_name: Agent to dispatch on participant connection (default: AGENT_NAME).
+        agent_name: Explicit dispatch name, otherwise use the configured deployment name.
         agent_metadata: Optional metadata to pass to the agent (will be JSON-encoded).
 
     Returns:
         JWT token string.
     """
-    # Use default agent name if not specified
-    dispatch_agent = agent_name if agent_name is not None else AGENT_NAME
+    dispatch_agent = _require_text(agent_name, "agent_name") if agent_name is not None else livekit_agent_name()
 
     # Build video grants
     grants = VideoGrants(

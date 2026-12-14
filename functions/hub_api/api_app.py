@@ -18,7 +18,6 @@ import uuid
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
-from urllib.parse import urlsplit, urlunsplit
 
 import boto3
 from agent_hub.artifact_service import (
@@ -48,11 +47,7 @@ from agent_hub.auth import (
     revoke_agent_token,
 )
 from agent_hub.broadcast import broadcast_event
-from agent_hub.browser_session_auth import (
-    BrowserSessionAuthenticationError,
-    BrowserSessionConfigurationError,
-    resolve_browser_session_user,
-)
+from agent_hub.browser_session_auth import configure_browser, resolve_browser_session_user
 from agent_hub.config import load_config
 from agent_hub.integrations import (
     IntegrationAccountCreate,
@@ -117,13 +112,12 @@ from agent_hub.memory_service import MemoryLayer, MemoryPurpose
 from agent_hub.semantic_lifecycle import MarvainSemanticLifecycle
 from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore, GraphLinkWrite, GraphObjectRef, GraphObjectWrite
 from agent_hub.v4_runtime import load_bindings, load_route, resolve_caller, resolve_human, resolve_route
-from agent_hub.semantic_tapdb import TEMPLATE_CODES
+from agent_hub.semantic_tapdb import TEMPLATE_CODES, mount_tapdb_api
 from agent_hub.session_lifecycle import SessionLifecycleError, SessionLifecycleState, validate_session_transition
 from artifact_repository import RdsArtifactRepository
-from daylily_auth_cognito.browser.session import (
-    CONFIG_STATE_KEY, CognitoWebSessionConfig, configure_session_middleware,
-)
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from daylily_auth_cognito.errors import AccessDenied, InvalidCredentials, Unavailable
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Security
+from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from recognition_repository import (
     RdsRecognitionRepository,
@@ -162,43 +156,13 @@ def _get_session_secret() -> str:
     raise RuntimeError("SESSION_SECRET_KEY or SESSION_SECRET_ARN is required")
 
 
-# The shared auth package owns session middleware and its cookie contract.
 _session_secret = _get_session_secret()
-_is_local = os.getenv("ENVIRONMENT", "").lower() in ("local", "dev", "test")
-
-
-def _register_browser_session_config() -> None:
-    """Register the explicit deployed browser-session contract at startup."""
-
-    if not (_cfg.cognito_domain and _cfg.cognito_user_pool_client_id and _cfg.cognito_redirect_uri):
-        raise RuntimeError("Cognito browser domain, client and callback must be configured")
-    redirect = urlsplit(_cfg.cognito_redirect_uri)
-    callback_suffix = "/auth/callback"
-    if redirect.scheme not in {"http", "https"} or not redirect.netloc or not redirect.path.endswith(callback_suffix):
-        raise RuntimeError("COGNITO_REDIRECT_URI must be an absolute /auth/callback URL")
-    root_path = redirect.path[: -len(callback_suffix)].rstrip("/")
-    public_base_url = urlunsplit((redirect.scheme, redirect.netloc, root_path, "", "")).rstrip("/")
-    session_config = CognitoWebSessionConfig(
-        domain=_cfg.cognito_domain,
-        client_id=_cfg.cognito_user_pool_client_id,
-        redirect_uri=_cfg.cognito_redirect_uri,
-        logout_uri=f"{public_base_url}/logged-out",
-        session_secret_key=_session_secret,
-        session_cookie_name="marvain_session",
-        session_max_age=3600 * 8,
-        public_base_url=public_base_url,
-        auth_mode="cognito",
-        scope="openid email profile aws.cognito.signin.user.admin",
-        client_secret=_cfg.cognito_user_pool_client_secret,
-        same_site="lax",
-        allow_insecure_http=redirect.scheme == "http" and _is_local,
-        server_instance_id=f"marvain-{_cfg.stage}",
-        identity_provider=_cfg.cognito_identity_provider or None,
-    )
-    configure_session_middleware(api_app, session_config)
-
-
-_register_browser_session_config()
+api_app.state.marvain_browser = configure_browser(
+    _cfg,
+    session_secret=_session_secret,
+    transaction_table=os.environ["MARVAIN_OAUTH_TRANSACTIONS_TABLE"],
+    ensure_user=lambda **identity: ensure_user_row(_get_db(), **identity),
+)
 
 # Lazy-load clients
 _db: RdsData | None = None
@@ -263,41 +227,66 @@ def get_bearer_user(request: Request) -> AuthenticatedUser:
     token = auth.split(" ", 1)[1].strip()
     try:
         user = authenticate_user_access_token(_get_db(), token)
+    except Unavailable as exc:
+        _record_auth_measurement(request, state="failed", detail_code="cognito_unavailable")
+        raise HTTPException(status_code=503, detail="Authentication unavailable") from exc
+    except AccessDenied as exc:
+        _record_auth_measurement(request, state="failed", detail_code="cognito_access_denied")
+        raise HTTPException(status_code=403, detail="Access denied") from exc
     except PermissionError:
         _record_auth_measurement(request, state="failed", detail_code="invalid_bearer_token")
         raise HTTPException(status_code=401, detail="Invalid access token")
+    request.state.identity_check_binding = hashlib.sha256(b"bearer:" + token.encode()).hexdigest()
     _record_auth_measurement(request, state="healthy", detail_code="cognito_bearer_verified")
     return user
 
 
 def get_browser_user(request: Request) -> AuthenticatedUser:
-    registered = request.app.state.__dict__.get(CONFIG_STATE_KEY)
-    if not isinstance(registered, CognitoWebSessionConfig):
-        raise HTTPException(status_code=500, detail="Browser session authentication is not configured")
     try:
-        user = resolve_browser_session_user(
-            request,
-            registered_session_config=registered,
-            expected_server_instance_id=f"marvain-{_cfg.stage}",
-            ensure_user=lambda **identity: ensure_user_row(_get_db(), **identity),
-        )
-    except BrowserSessionAuthenticationError as exc:
-        _record_auth_measurement(request, state="failed", detail_code=exc.code)
+        user = resolve_browser_session_user(request)
+    except InvalidCredentials as exc:
+        _record_auth_measurement(request, state="failed", detail_code="invalid_browser_session")
         raise HTTPException(status_code=401, detail="Invalid browser session") from exc
-    except BrowserSessionConfigurationError as exc:
-        _record_auth_measurement(request, state="failed", detail_code=exc.code)
-        raise HTTPException(status_code=500, detail="Browser session authentication is not configured") from exc
+    except AccessDenied as exc:
+        _record_auth_measurement(request, state="failed", detail_code="browser_session_rejected")
+        raise HTTPException(status_code=403, detail="Access denied") from exc
+    except Unavailable as exc:
+        _record_auth_measurement(request, state="failed", detail_code="browser_session_unavailable")
+        raise HTTPException(status_code=503, detail="Authentication unavailable") from exc
     _record_auth_measurement(request, state="healthy", detail_code="browser_session_verified")
     return user
 
 
-def get_user(request: Request) -> AuthenticatedUser:
-    """Select exactly one human-authentication mode from presented credentials."""
+_human_bearer = HTTPBearer(
+    scheme_name="CognitoAccessToken", bearerFormat="JWT", auto_error=False,
+    description="Cognito user access token for the registered Marvain app client, with aws.cognito.signin.user.admin.",
+)
+_human_cookie = APIKeyCookie(
+    name=api_app.state.marvain_browser.browser.cookie, scheme_name="MarvainSession", auto_error=False,
+    description="Signed session issued by Marvain Hosted UI login.",
+)
 
-    auth = request.headers.get("authorization") or request.headers.get("Authorization")
-    if auth is not None:
+
+def get_user(
+    request: Request,
+    _bearer: HTTPAuthorizationCredentials | None = Security(_human_bearer),
+    _session: str | None = Security(_human_cookie),
+) -> AuthenticatedUser:
+    """One human identity for both transports. An invalid Authorization header must fail even with a valid cookie."""
+    if "authorization" in request.headers:
         return get_bearer_user(request)
     return get_browser_user(request)
+
+
+def require_graph_reader(user: AuthenticatedUser = Depends(get_user)) -> dict[str, str]:
+    """Only explicitly granted subjects in this Cognito pool may read across agents."""
+    grants = os.environ.get("MARVAIN_TAPDB_GRAPH_READER_SUBJECTS", "")
+    if not user.cognito_sub or user.cognito_sub not in {item.strip() for item in grants.split(",") if item.strip()}:
+        raise HTTPException(status_code=403, detail="A deployment-wide TapDB graph reader grant is required")
+    return {"username": user.cognito_sub}
+
+
+mount_tapdb_api(api_app, auth_dependency=require_graph_reader, host_session_secret=_session_secret)
 
 
 def _measurement_evidence_id(request: Request, prefix: str) -> str:
@@ -347,7 +336,7 @@ def _dependency_configuration() -> dict[str, bool]:
         "authentication": bool(_cfg.cognito_user_pool_id and _cfg.cognito_user_pool_client_id),
         "database": bool(_cfg.db_resource_arn and _cfg.db_secret_arn and _cfg.db_name),
         "livekit": bool(_cfg.livekit_url and _cfg.livekit_secret_arn),
-        "tapdb": bool(os.getenv("MARVAIN_TAPDB_CONFIG_PATH") or os.getenv("TAPDB_CONFIG_PATH")),
+        "tapdb": api_app.state.tapdb_dag_v2_mount.mounted,
     }
 
 

@@ -4,7 +4,7 @@
     {
       "name": "Marvain Animal Actor",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "actor",
       "subtype": "animal",
       "version": "1.0",
@@ -28,7 +28,7 @@
     {
       "name": "Marvain Authenticated Principal",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "identity",
       "subtype": "principal",
       "version": "1.0",
@@ -51,7 +51,7 @@
     {
       "name": "Marvain Software Agent Run",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "identity",
       "subtype": "agent_run",
       "version": "1.0",
@@ -75,7 +75,7 @@
     {
       "name": "Marvain Embodiment",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "identity",
       "subtype": "embodiment",
       "version": "1.0",
@@ -98,7 +98,7 @@
     {
       "name": "Marvain Encounter Episode",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "episode",
       "subtype": "encounter",
       "version": "1.0",
@@ -122,7 +122,7 @@
     {
       "name": "Marvain Memory Correction",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "memory",
       "subtype": "correction",
       "version": "1.0",
@@ -145,7 +145,7 @@
     {
       "name": "Marvain Actor Association",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "recognition",
       "subtype": "actor_association",
       "version": "1.0",
@@ -168,7 +168,7 @@
     {
       "name": "Marvain Work Handoff",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "work",
       "subtype": "handoff",
       "version": "1.0",
@@ -192,7 +192,7 @@
     {
       "name": "Marvain Companion Agent",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "agent",
       "subtype": "companion",
       "version": "1.0",
@@ -218,7 +218,7 @@
     {
       "name": "Marvain Human Person",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "person",
       "subtype": "human",
       "version": "1.0",
@@ -247,7 +247,7 @@
     {
       "name": "Marvain User Account",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "account",
       "subtype": "user",
       "version": "1.0",
@@ -274,7 +274,7 @@
     {
       "name": "Marvain Physical Location",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "location",
       "subtype": "physical_site",
       "version": "1.0",
@@ -302,7 +302,7 @@
     {
       "name": "Marvain Physical Space",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "space",
       "subtype": "physical_room",
       "version": "1.0",
@@ -332,7 +332,7 @@
     {
       "name": "Marvain Satellite Device",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "device",
       "subtype": "satellite",
       "version": "1.0",
@@ -363,7 +363,7 @@
     {
       "name": "Marvain Device Capability",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "device",
       "subtype": "capability",
       "version": "1.0",
@@ -391,7 +391,7 @@
     {
       "name": "Marvain Conversation Session",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "session",
       "subtype": "conversation",
       "version": "1.0",
@@ -422,7 +422,7 @@
     {
       "name": "Marvain Transcript Event",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "event",
       "subtype": "transcript",
       "version": "1.0",
@@ -453,7 +453,7 @@
     {
       "name": "Marvain Sensor Event",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "event",
       "subtype": "sensor",
       "version": "1.0",
@@ -483,7 +483,7 @@
     {
       "name": "Marvain Memory Candidate",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "memory",
       "subtype": "candidate",
       "version": "1.0",
@@ -514,7 +514,7 @@
     {
       "name": "Marvain Committed Memory",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "memory",
       "subtype": "committed",
       "version": "1.0",
@@ -544,7 +544,7 @@
     {
       "name": "Marvain Memory Tombstone",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "memory",
       "subtype": "tombstone",
       "version": "1.0",
@@ -570,7 +570,7 @@
     {
       "name": "Marvain Recognition Observation",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "recognition",
       "subtype": "observation",
       "version": "1.0",
@@ -602,7 +602,7 @@
     {
       "name": "Marvain Identity Hypothesis",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "recognition",
       "subtype": "identity_hypothesis",
       "version": "1.0",
@@ -631,7 +631,7 @@
     {
       "name": "Marvain Presence Assertion",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "presence",
       "subtype": "assertion",
       "version": "1.0",
@@ -660,7 +660,7 @@
     {
       "name": "Marvain Consent Grant",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "policy",
       "subtype": "consent_grant",
       "version": "1.0",
@@ -688,7 +688,7 @@
     {
       "name": "Marvain Artifact Reference",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "artifact",
       "subtype": "reference",
       "version": "1.0",
@@ -718,7 +718,7 @@
     {
       "name": "Marvain Action Proposal",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "action",
       "subtype": "proposal",
       "version": "1.0",
@@ -747,7 +747,7 @@
     {
       "name": "Marvain Action Approval",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "action",
       "subtype": "approval",
       "version": "1.0",
@@ -775,7 +775,7 @@
     {
       "name": "Marvain Action Execution",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "action",
       "subtype": "execution",
       "version": "1.0",
@@ -805,7 +805,7 @@
     {
       "name": "Marvain Action Result",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "action",
       "subtype": "result",
       "version": "1.0",
@@ -833,7 +833,7 @@
     {
       "name": "Marvain Persona",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "persona",
       "subtype": "agent_persona",
       "version": "1.0",
@@ -862,7 +862,7 @@
     {
       "name": "Marvain Situated Scene",
       "polymorphic_discriminator": "generic_template",
-      "category": "MVN",
+      "category": "marvain",
       "type": "scene",
       "subtype": "situated",
       "version": "1.0",

@@ -38,14 +38,15 @@ def _load_hub_api_app_module():
     os.environ.setdefault("DB_SECRET_ARN", "arn:aws:secretsmanager:us-west-2:123:secret:dummy")
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
-    os.environ.setdefault("SESSION_SECRET_KEY", "test-session-secret")
 
     api_app_py = repo_root / "functions" / "hub_api" / "api_app.py"
     spec = importlib.util.spec_from_file_location("hub_api_api_app_for_tests_rejoin", api_app_py)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(mod)
     return mod
 
@@ -66,7 +67,8 @@ def _load_agent_worker_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    with mock.patch.dict(os.environ, {"LIVEKIT_AGENT_NAME": "forge"}):
+        spec.loader.exec_module(mod)
     mod.AGENT_DISCONNECT_DELAY_SECONDS = 0.0
     return mod
 

@@ -9,75 +9,70 @@ EUID lookup, and graph payloads.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Protocol
-from urllib.parse import quote_plus
-from uuid import UUID
+from uuid import UUID, uuid4
 
 MARVAIN_TAPDB_DOMAIN_CODE = "V"
 MARVAIN_TAPDB_OWNER_REPO = "marvain"
+MARVAIN_TAPDB_ISSUANCE_PROFILE = {"version": 1, "mode": "canonical"}
+MARVAIN_TAPDB_CA_BUNDLE = Path(__file__).resolve().parent / "certs" / "rds-ca-bundle.pem"
+MARVAIN_TAPDB_HOSTED_CONFIG = Path("/tmp/marvain-tapdb.json")
 _MERIDIAN_PREFIX_RE = re.compile(r"^[0-9A-HJ-KMNP-TV-Z]{1,4}$")
-EXTERNAL_REFERENCE_TEMPLATE = "XRF/external_identifier/tapdb_object/1.0/"
+EXTERNAL_REFERENCE_TEMPLATE = "reference/external_identifier/opaque/1.0/"
 INBOX_RECEIPT_REFERENCE_SYSTEM = "marvain-tapdb-inbox"
 
 
-def _find_template_root() -> Path:
-    here = Path(__file__).resolve()
-    candidates: list[Path] = []
-    env_root = os.getenv("MARVAIN_TAPDB_TEMPLATE_ROOT")
-    if env_root:
-        candidates.append(Path(env_root))
-    candidates.extend(parent / "tapdb_templates" for parent in (here.parent, *here.parents))
-    for candidate in candidates:
-        if (candidate / "MVN" / "marvain.json").exists():
-            return candidate
-    return candidates[0] if candidates else here.parent / "tapdb_templates"
-
-
-MARVAIN_TAPDB_TEMPLATE_ROOT = _find_template_root()
+MARVAIN_TAPDB_TEMPLATE_ROOT = (
+    Path(os.environ["MARVAIN_TAPDB_TEMPLATE_ROOT"])
+    if "MARVAIN_TAPDB_TEMPLATE_ROOT" in os.environ
+    else (Path(__file__).parent / "../../../../tapdb_templates").resolve()
+)
 MARVAIN_TAPDB_TEMPLATE_DIR = MARVAIN_TAPDB_TEMPLATE_ROOT
 MARVAIN_TAPDB_DOMAIN_REGISTRY = MARVAIN_TAPDB_TEMPLATE_ROOT / "domain_code_registry.json"
 MARVAIN_TAPDB_PREFIX_REGISTRY = MARVAIN_TAPDB_TEMPLATE_ROOT / "prefix_ownership_registry.json"
 
 TEMPLATE_CODES: dict[str, str] = {
-    "agent": "MVN/agent/companion/1.0/",
-    "person": "MVN/person/human/1.0/",
-    "animal": "MVN/actor/animal/1.0/",
-    "actor_association": "MVN/recognition/actor_association/1.0/",
-    "principal": "MVN/identity/principal/1.0/",
-    "agent_run": "MVN/identity/agent_run/1.0/",
-    "embodiment": "MVN/identity/embodiment/1.0/",
-    "episode": "MVN/episode/encounter/1.0/",
-    "memory_correction": "MVN/memory/correction/1.0/",
-    "work_handoff": "MVN/work/handoff/1.0/",
-    "account": "MVN/account/user/1.0/",
-    "location": "MVN/location/physical_site/1.0/",
-    "space": "MVN/space/physical_room/1.0/",
-    "scene": "MVN/scene/situated/1.0/",
-    "device": "MVN/device/satellite/1.0/",
-    "capability": "MVN/device/capability/1.0/",
-    "session": "MVN/session/conversation/1.0/",
-    "event_transcript": "MVN/event/transcript/1.0/",
-    "event_sensor": "MVN/event/sensor/1.0/",
-    "memory_candidate": "MVN/memory/candidate/1.0/",
-    "memory_committed": "MVN/memory/committed/1.0/",
-    "memory_tombstone": "MVN/memory/tombstone/1.0/",
-    "recognition_observation": "MVN/recognition/observation/1.0/",
-    "recognition_hypothesis": "MVN/recognition/identity_hypothesis/1.0/",
-    "presence_assertion": "MVN/presence/assertion/1.0/",
-    "consent_grant": "MVN/policy/consent_grant/1.0/",
-    "artifact_reference": "MVN/artifact/reference/1.0/",
-    "action_proposal": "MVN/action/proposal/1.0/",
-    "action_approval": "MVN/action/approval/1.0/",
-    "action_execution": "MVN/action/execution/1.0/",
-    "action_result": "MVN/action/result/1.0/",
-    "persona": "MVN/persona/agent_persona/1.0/",
+    "agent": "marvain/agent/companion/1.0/",
+    "person": "marvain/person/human/1.0/",
+    "animal": "marvain/actor/animal/1.0/",
+    "actor_association": "marvain/recognition/actor_association/1.0/",
+    "principal": "marvain/identity/principal/1.0/",
+    "agent_run": "marvain/identity/agent_run/1.0/",
+    "embodiment": "marvain/identity/embodiment/1.0/",
+    "episode": "marvain/episode/encounter/1.0/",
+    "memory_correction": "marvain/memory/correction/1.0/",
+    "work_handoff": "marvain/work/handoff/1.0/",
+    "account": "marvain/account/user/1.0/",
+    "location": "marvain/location/physical_site/1.0/",
+    "space": "marvain/space/physical_room/1.0/",
+    "scene": "marvain/scene/situated/1.0/",
+    "device": "marvain/device/satellite/1.0/",
+    "capability": "marvain/device/capability/1.0/",
+    "session": "marvain/session/conversation/1.0/",
+    "event_transcript": "marvain/event/transcript/1.0/",
+    "event_sensor": "marvain/event/sensor/1.0/",
+    "memory_candidate": "marvain/memory/candidate/1.0/",
+    "memory_committed": "marvain/memory/committed/1.0/",
+    "memory_tombstone": "marvain/memory/tombstone/1.0/",
+    "recognition_observation": "marvain/recognition/observation/1.0/",
+    "recognition_hypothesis": "marvain/recognition/identity_hypothesis/1.0/",
+    "presence_assertion": "marvain/presence/assertion/1.0/",
+    "consent_grant": "marvain/policy/consent_grant/1.0/",
+    "artifact_reference": "marvain/artifact/reference/1.0/",
+    "action_proposal": "marvain/action/proposal/1.0/",
+    "action_approval": "marvain/action/approval/1.0/",
+    "action_execution": "marvain/action/execution/1.0/",
+    "action_result": "marvain/action/result/1.0/",
+    "persona": "marvain/persona/agent_persona/1.0/",
 }
 
 
@@ -141,15 +136,6 @@ class TemplateValidationResult:
     issues: list[str]
 
 
-@dataclass(frozen=True)
-class TemplateSeedResult:
-    templates_loaded: int
-    inserted: int
-    updated: int
-    skipped: int
-    prefixes_ensured: int
-
-
 class TapdbSemanticStore(Protocol):
     """Narrow interface used by Marvain domain services."""
 
@@ -179,9 +165,13 @@ class TapdbSemanticStore(Protocol):
 
 
 def validate_marvain_template_pack() -> TemplateValidationResult:
+    from daylily_tapdb.issuance import IssuanceProfile
     from daylily_tapdb.templates.loader import validate_template_configs
 
-    templates, issues = validate_template_configs(MARVAIN_TAPDB_TEMPLATE_DIR, strict=True)
+    templates, issues = validate_template_configs(
+        MARVAIN_TAPDB_TEMPLATE_DIR, strict=True,
+        issuance_profile=IssuanceProfile.from_mapping(MARVAIN_TAPDB_ISSUANCE_PROFILE),
+    )
     return TemplateValidationResult(
         templates_loaded=len(templates),
         issues=[
@@ -191,73 +181,36 @@ def validate_marvain_template_pack() -> TemplateValidationResult:
     )
 
 
-def _build_secret_db_url(*, secret_arn: str, host: str, port: int, database: str, region: str) -> str:
-    import json
+def initialize_aurora_schema(*, config_path: Path) -> None:
+    """TapDB owns schema, fresh baseline, issuer and runtime grants in one operation."""
+    from daylily_tapdb.cli.context import request_config_path
+    from daylily_tapdb.cli.db import db_schema_apply
 
-    import boto3
-
-    client = boto3.client("secretsmanager", region_name=region)
-    payload = client.get_secret_value(SecretId=secret_arn)
-    secret = json.loads(payload["SecretString"])
-    username = str(secret.get("username") or "agenthub")
-    password = str(secret["password"])
-    return (
-        f"postgresql+psycopg2://{quote_plus(username)}:{quote_plus(password)}"
-        f"@{host}:{int(port)}/{database}?sslmode=require"
-    )
+    with request_config_path(config_path):
+        db_schema_apply(reinitialize=False, claim_template_prefix=False)
 
 
-def initialize_aurora_schema(
-    *, config_path: Path, host: str, port: int, username: str, password: str,
-    database: str, region: str,
-) -> None:
-    """Apply the owning 7.0.11 schema, prefix setup and migration baseline once.
+def seed_aurora_templates(*, config_path: Path, template_dir: Path, overwrite: bool, dry_run: bool = False) -> None:
+    """Seeding needs the operator. TapDB owns template validation, issuance and grants."""
+    from daylily_tapdb.cli.context import request_config_path
+    from daylily_tapdb.cli.db import seed_templates
 
-    The schema locator and two post-apply TapDB helpers are the exact private
-    functions used by the 7.0.11 CLI and are version-coupled; no schema is copied here.
-    """
-    from daylily_tapdb.aurora.schema_deployer import AuroraSchemaDeployer
-    from daylily_tapdb.cli.context import clear_cli_context, set_cli_context
-    from daylily_tapdb.cli.db import (Environment, _find_schema_file,
-                                      _sync_identity_prefix_config, _write_migration_baseline)
-
-    set_cli_context(config_path=config_path)
-    try:
-        success, output = AuroraSchemaDeployer.deploy_schema(
-            host=host, port=port, user=username, database=database, region=region,
-            schema_file=_find_schema_file(), iam_auth=False, password=password,
-        )
-        if not success:
-            raise RuntimeError(f"TapDB owner schema apply failed: {output}")
-        try:
-            _sync_identity_prefix_config(Environment.target)
-        except Exception as exc:
-            raise RuntimeError(f"TapDB schema applied, but owner prefix setup failed: {exc}") from exc
-        try:
-            _write_migration_baseline(Environment.target)
-        except Exception as exc:
-            raise RuntimeError(f"TapDB schema and prefixes applied, but owner migration baseline failed: {exc}") from exc
-    finally:
-        clear_cli_context()
+    with request_config_path(config_path):
+        seed_templates(config_path=template_dir, skip_existing=not overwrite, dry_run=dry_run)
 
 
-def initialize_aurora_prefixes(*, config_path: Path) -> None:
-    """Run TapDB's owner-scoped prefix setup against an already applied schema."""
-    from daylily_tapdb.cli.context import clear_cli_context, set_cli_context
-    from daylily_tapdb.cli.db import Environment, _sync_identity_prefix_config
-
-    set_cli_context(config_path=config_path)
-    try:
-        _sync_identity_prefix_config(Environment.target)
-    finally:
-        clear_cli_context()
-
-
-def write_hosted_tapdb_runtime_config() -> Path:
-    """Write the mounted TapDB GUI's explicit target without fetching credentials."""
+def tapdb_ui_port() -> int:
     from daylily_tapdb.cli import DEFAULT_UI_PORT
 
+    return DEFAULT_UI_PORT
+
+
+def write_hosted_tapdb_runtime_config(
+    *, host_session_secret: str | None = None, dot_tenant_id: UUID | None = None,
+) -> Path:
+    """Write one explicit runtime target. Only Hub embeds the host-authenticated GUI."""
     names = (
+        "MARVAIN_TAPDB_TEMPLATE_ROOT",
         "MARVAIN_TAPDB_CONFIG_PATH", "TAPDB_DB_HOST", "TAPDB_DB_PORT", "TAPDB_DB_NAME",
         "TAPDB_DB_SECRET_ARN", "TAPDB_DB_USERNAME", "TAPDB_CLUSTER_IDENTIFIER", "AWS_REGION",
         "MERIDIAN_DOMAIN_CODE", "TAPDB_OWNER_REPO", "TAPDB_SSLROOTCERT",
@@ -272,6 +225,7 @@ def write_hosted_tapdb_runtime_config() -> Path:
             "config_version": 4,
             "client_id": "marvain",
             "database_name": database,
+            "issuance_profile": MARVAIN_TAPDB_ISSUANCE_PROFILE,
             "owner_repo_name": values["TAPDB_OWNER_REPO"],
             "domain_registry_path": str(MARVAIN_TAPDB_DOMAIN_REGISTRY),
             "prefix_ownership_registry_path": str(MARVAIN_TAPDB_PREFIX_REGISTRY),
@@ -281,9 +235,11 @@ def write_hosted_tapdb_runtime_config() -> Path:
             "engine_type": "aurora",
             "host": values["TAPDB_DB_HOST"],
             "port": values["TAPDB_DB_PORT"],
-            "ui_port": str(DEFAULT_UI_PORT),
+            "ui_port": str(tapdb_ui_port()),
             "database": database,
             "schema_name": "public",
+            "allow_global_claims": True,
+            "additional_tenant_ids": [str(dot_tenant_id)] if dot_tenant_id is not None else [],
             "user": values["TAPDB_DB_USERNAME"],
             "region": values["AWS_REGION"],
             "iam_auth": "false",
@@ -294,6 +250,13 @@ def write_hosted_tapdb_runtime_config() -> Path:
             "domain_code": values["MERIDIAN_DOMAIN_CODE"],
         },
     }
+    if host_session_secret is not None:
+        config["admin"] = {
+            "security": {"production_like": True},
+            "session": {
+                "secret": hmac.digest(host_session_secret.encode(), b"marvain:tapdb:admin:v1", "sha256").hex(),
+            },
+        }
     path = Path(values["MARVAIN_TAPDB_CONFIG_PATH"])
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as output:
@@ -301,37 +264,70 @@ def write_hosted_tapdb_runtime_config() -> Path:
     return path
 
 
+def mount_tapdb_api(app: Any, *, auth_dependency: Callable[..., Any], host_session_secret: str) -> None:
+    """Install authenticated DAG routes on the headless API, independent of the GUI."""
+    from daylily_tapdb.web import DagV2Limits, mount_tapdb_dag_surfaces
+
+    source = os.environ["MARVAIN_TAPDB_CONFIG_SOURCE"]
+    if source == "hosted":
+        path = write_hosted_tapdb_runtime_config(host_session_secret=host_session_secret)
+    elif source == "file":
+        path = Path(os.environ["MARVAIN_TAPDB_CONFIG_PATH"])
+    else:
+        raise RuntimeError("MARVAIN_TAPDB_CONFIG_SOURCE must be hosted or file")
+    result = mount_tapdb_dag_surfaces(
+        app, config_path=str(path), service_id="marvain", display_name="TapDB",
+        auth_dependency=auth_dependency,
+        limits=DagV2Limits(max_depth=8, max_nodes=1_000, max_search_page_size=100),
+    )
+    if not result.mounted:
+        raise RuntimeError(f"TapDB DAG v2 mount failed: {result.diagnostic}")
+
+
 class DaylilyTapdbSemanticStore:
     """Production TapDB repository boundary using established TapDB/Bloom patterns."""
 
-    def __init__(
-        self,
-        *,
-        db_url: str,
-        domain_code: str = MARVAIN_TAPDB_DOMAIN_CODE,
-        owner_repo_name: str = MARVAIN_TAPDB_OWNER_REPO,
-        template_dir: Path = MARVAIN_TAPDB_TEMPLATE_DIR,
-    ) -> None:
+    def __init__(self, *, config_path: Path, service: str, operation_id: str) -> None:
+        from daylily_tapdb.cli.db_config import get_db_config
         from daylily_tapdb.connection import TAPDBConnection
         from daylily_tapdb.factory.instance import InstanceFactory
+        from daylily_tapdb.security_context import Attribution, configured_graph_tenant_scope
         from daylily_tapdb.templates.manager import TemplateManager
-        from sqlalchemy.engine import make_url
 
-        self.domain_code = domain_code
-        self.owner_repo_name = owner_repo_name
-        self.template_dir = template_dir
+        cfg = get_db_config(config_path=config_path)
+        self.domain_code = cfg["domain_code"]
+        self.owner_repo_name = cfg["owner_repo_name"]
+        self.graph_scope = configured_graph_tenant_scope(cfg)
         self.connection = TAPDBConnection(
-            db_url=db_url,
-            db_user=make_url(db_url).username,
-            engine_type="aurora",
-            echo_sql=False,
-            domain_code=domain_code,
-            owner_repo_name=owner_repo_name,
-            schema_name="public",
-            app_username="marvain.tapdb_writer",
+            db_hostname=f"{cfg['host']}:{cfg['port']}",
+            db_hostaddr=cfg.get("hostaddr"),
+            db_user=cfg["user"],
+            db_name=cfg["database"],
+            db_pass=cfg["password"],
+            engine_type=cfg["engine_type"],
+            region=cfg["region"],
+            iam_auth=cfg["iam_auth"].lower() == "true",
+            secret_arn=cfg["secret_arn"] or None,
+            aws_profile=cfg["aws_profile"] or None,
+            sslrootcert=cfg["sslrootcert"],
+            server_port=int(cfg["server_port"]) if "server_port" in cfg else None,
+            domain_code=self.domain_code,
+            owner_repo_name=self.owner_repo_name,
+            schema_name=cfg["schema_name"],
+            tenant_id=cfg["tenant_id"] or None,
+            additional_tenant_ids=tuple(cfg["additional_tenant_ids"]),
+            allow_global_rows=cfg["allow_global_claims"],
+            config_identity=cfg["config_path"],
+            issuance_profile=cfg["issuance_profile"],
+            connection_role="runtime",
+            app_username=service,
+            attribution=Attribution(
+                actor_kind="service", actor_issuer=self.owner_repo_name, actor_subject=service,
+                service_identity=service, request_id=str(uuid4()), operation_id=operation_id,
+            ),
         )
-        self.template_manager = TemplateManager(config_path=template_dir)
-        self.factory = InstanceFactory(self.template_manager, domain_code=domain_code)
+        self.template_manager = TemplateManager(config_path=MARVAIN_TAPDB_TEMPLATE_DIR)
+        self.factory = InstanceFactory(self.template_manager, domain_code=self.domain_code)
 
     @staticmethod
     def _template_code(obj: Any) -> str:
@@ -344,63 +340,77 @@ class DaylilyTapdbSemanticStore:
         )
 
     @classmethod
-    def _semantic_object_from_instance(cls, instance: Any) -> SemanticObject:
+    def _semantic_object_from_instance(cls, instance: Any, *, lineage: Any = None) -> SemanticObject:
         json_addl = getattr(instance, "json_addl", None) or {}
         properties = json_addl.get("properties") if isinstance(json_addl, dict) else {}
         if not isinstance(properties, dict):
             properties = {}
+        template_code = cls._template_code(instance)
+        lifecycle = instance.bstatus
+        if (template_code == EXTERNAL_REFERENCE_TEMPLATE and properties.get("namespace") == "marvain"
+                and properties.get("kind") == "external-identifier"):
+            # Issuers can be URLs. Preserve the exact issuer and opaque subject
+            # without putting a URL into TapDB's lowercase namespace token.
+            system, target = json.loads(properties["value"])
+            properties = {"external_identifier": {
+                "system": system, "target_euid": target, "href": properties["canonical_uri"],
+            }}
+            if lineage is not None:
+                assertion = lineage.json_addl["properties"]
+                if assertion["assertion_authority"] != MARVAIN_TAPDB_OWNER_REPO:
+                    raise ValueError("Marvain reference has an unexpected assertion authority")
+                provenance = json.loads(assertion["assertion_provenance"])
+                lifecycle = provenance["lifecycle_state"]
+                properties.update(provenance["metadata"])
         return SemanticObject(
             semantic_id=str(getattr(instance, "euid", "")),
-            template_code=cls._template_code(instance),
+            template_code=template_code,
             name=str(getattr(instance, "name", "")),
             properties=dict(properties),
-            lifecycle_state=str(getattr(instance, "bstatus", "") or properties.get("lifecycle_state") or "created"),
+            lifecycle_state=str(lifecycle),
+        )
+
+    @staticmethod
+    def _external_target(system: str, target: str, href: str | None = None) -> Any:
+        from daylily_tapdb.external_references import ExternalIdentifierTarget
+
+        if not all(isinstance(token, str) and token and token == token.strip() for token in (system, target)):
+            raise ValueError("External references require an exact issuer and identifier")
+        return ExternalIdentifierTarget(
+            namespace="marvain", kind="external-identifier",
+            value=json.dumps([system, target], ensure_ascii=False, separators=(",", ":")),
+            scope="public_global", canonical_uri=href,
+        )
+
+    def attach_external_reference(
+        self, session: Any, source: Any, *, properties: dict[str, Any], lifecycle_state: str, relationship_type: str,
+    ) -> Any:
+        """Claim a typed identifier and assert its source-specific facts on the native lineage."""
+        from daylily_tapdb.external_references import ExternalLinkSpec, ExternalReferenceService
+
+        identifier = properties["external_identifier"]
+        metadata = {k: v for k, v in properties.items() if k not in {"root_euid", "external_identifier", "href"}}
+        spec = ExternalLinkSpec(
+            target=self._external_target(identifier["system"], identifier["target_euid"], identifier.get("href")),
+            relationship_type=relationship_type,
+            assertion_authority=self.owner_repo_name,
+            asserted_at=datetime.now(timezone.utc),
+            assertion_provenance=json.dumps(
+                {"lifecycle_state": lifecycle_state, "metadata": metadata}, sort_keys=True, separators=(",", ":"),
+            ),
+        )
+        return ExternalReferenceService(session).attach(
+            source, spec, expected_source_revision=source.record_revision,
         )
 
     @classmethod
-    def from_environment(cls) -> "DaylilyTapdbSemanticStore":
-        db_url = str(os.getenv("TAPDB_DATABASE_URL") or "").strip()
-        if not db_url:
-            secret_arn = str(os.environ["TAPDB_DB_SECRET_ARN"])
-            host = str(os.environ["TAPDB_DB_HOST"])
-            port = int(os.getenv("TAPDB_DB_PORT", "5432"))
-            database = str(os.environ["TAPDB_DB_NAME"])
-            region = str(os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "us-east-1")
-            db_url = _build_secret_db_url(
-                secret_arn=secret_arn,
-                host=host,
-                port=port,
-                database=database,
-                region=region,
-            )
+    def from_environment(
+        cls, *, service: str = "marvain.hub", operation_id: str | None = None,
+    ) -> "DaylilyTapdbSemanticStore":
         return cls(
-            db_url=db_url,
-            domain_code=str(os.getenv("MERIDIAN_DOMAIN_CODE") or MARVAIN_TAPDB_DOMAIN_CODE),
-            owner_repo_name=str(os.getenv("TAPDB_OWNER_REPO") or MARVAIN_TAPDB_OWNER_REPO),
-        )
-
-    def seed_templates(self, *, overwrite: bool) -> TemplateSeedResult:
-        from daylily_tapdb.templates.loader import find_tapdb_core_config_dir, load_template_configs, seed_templates
-
-        core_dir = find_tapdb_core_config_dir()
-        templates = load_template_configs([core_dir, self.template_dir])
-        with self.connection.session_scope(commit=True) as session:
-            summary = seed_templates(
-                session,
-                templates,
-                overwrite=overwrite,
-                core_config_dir=core_dir,
-                domain_code=self.domain_code,
-                owner_repo_name=self.owner_repo_name,
-                domain_registry_path=MARVAIN_TAPDB_DOMAIN_REGISTRY,
-                prefix_registry_path=MARVAIN_TAPDB_PREFIX_REGISTRY,
-            )
-        return TemplateSeedResult(
-            templates_loaded=summary.templates_loaded,
-            inserted=summary.inserted,
-            updated=summary.updated,
-            skipped=summary.skipped,
-            prefixes_ensured=summary.prefixes_ensured,
+            config_path=Path(os.environ["MARVAIN_TAPDB_CONFIG_PATH"]),
+            service=service,
+            operation_id=str(uuid4()) if operation_id is None else operation_id,
         )
 
     def ensure_schema(self) -> bool:
@@ -459,13 +469,18 @@ class DaylilyTapdbSemanticStore:
         if not keys or any(not key.strip() for key in keys) or len(set(keys)) != len(keys):
             raise ValueError("graph requires unique nonempty object keys")
         instances: dict[str, Any] = {}
+        references: dict[str, GraphObjectWrite] = {}
         for item in objects:
+            if item.template_code == EXTERNAL_REFERENCE_TEMPLATE:
+                references[item.key] = item
+                continue
             instance = self.factory.create_instance(
                 session, template_code=item.template_code, name=item.name,
                 properties={**item.properties, "lifecycle_state": item.lifecycle_state}, create_children=False,
             )
             instance.bstatus = item.lifecycle_state
             instances[item.key] = instance
+        session.flush()
 
         def resolve(ref: GraphObjectRef) -> Any:
             if ref.key is not None:
@@ -477,13 +492,26 @@ class DaylilyTapdbSemanticStore:
                 raise KeyError(f"unknown TapDB instance: {ref.semantic_id}")
             return obj
 
+        written_references: dict[str, SemanticObject] = {}
         for link in links:
             if not link.relationship_type.strip():
                 raise ValueError("graph relationship_type is required")
+            if link.child.key in references:
+                reference = references[link.child.key]
+                result = self.attach_external_reference(
+                    session, resolve(link.parent), properties=reference.properties,
+                    lifecycle_state=reference.lifecycle_state, relationship_type=link.relationship_type,
+                )
+                written_references[reference.key] = self._semantic_object_from_instance(
+                    result.reference, lineage=result.lineage,
+                )
+                continue
             self.factory.link_instances(session, resolve(link.parent), resolve(link.child),
                                         relationship_type=link.relationship_type)
+        if references.keys() != written_references.keys():
+            raise ValueError("External references require an explicit source and relationship")
         session.flush()
-        return {key: self._semantic_object_from_instance(instance) for key, instance in instances.items()}
+        return {key: self._semantic_object_from_instance(instance) for key, instance in instances.items()} | written_references
 
     def create_graph(
         self, *, objects: tuple[GraphObjectWrite, ...], links: tuple[GraphLinkWrite, ...],
@@ -552,14 +580,13 @@ class DaylilyTapdbSemanticStore:
 
     def _inbox_graph_result(self, session: Any, *, receipt_id: str) -> SemanticObject:
         """Resolve the result of a processed command through its exact receipt reference."""
-        from daylily_tapdb.models.instance import generic_instance
+        from daylily_tapdb.external_references import ExternalReferenceService
 
-        reference = session.query(generic_instance).filter_by(
-            is_deleted=False, domain_code=self.domain_code,
-            category="XRF", type="external_identifier", subtype="tapdb_object", version="1.0",
-        ).filter(generic_instance.json_addl["properties"]["external_identifier"].contains({
-            "system": INBOX_RECEIPT_REFERENCE_SYSTEM, "target_euid": receipt_id,
-        })).one()
+        reference = ExternalReferenceService(session).resolve(
+            self._external_target(INBOX_RECEIPT_REFERENCE_SYSTEM, receipt_id)
+        )
+        if reference is None:
+            raise RuntimeError("Processed TapDB inbox message is missing its receipt reference")
         edge = reference.child_of_lineages.filter_by(is_deleted=False, relationship_type="has_external_reference").one()
         return self._semantic_object_from_instance(edge.parent_instance)
 
@@ -606,10 +633,11 @@ class DaylilyTapdbSemanticStore:
                     grouped: dict[str, list[SemanticObject]] = {}
                     for edge in edges:
                         related = getattr(edge, attr)
-                        if not related.is_deleted:
-                            self.instances[str(related.euid)] = related
+                        if related is None or related.is_deleted:
+                            continue
+                        self.instances[str(related.euid)] = related
                         grouped.setdefault(edge.relationship_type, []).append(
-                            store._semantic_object_from_instance(related))
+                            store._semantic_object_from_instance(related, lineage=edge))
                     self.relations[key] = {kind: tuple(items) for kind, items in grouped.items()}
                 return self.relations[key].get(relationship_type, ())
 
@@ -710,11 +738,14 @@ class DaylilyTapdbSemanticStore:
             return [self._semantic_object_from_instance(row) for row in rows]
 
     def graph_for(self, semantic_id: str, *, max_depth: int = 3) -> dict[str, Any]:
-        from daylily_tapdb.services.graph_payloads import build_graph_payload
+        from daylily_tapdb.services.graph_payloads import GraphLineageReader, build_graph_v2_payload
         from daylily_tapdb.services.object_lookup import find_object_by_euid
 
         with self.connection.session_scope(commit=False) as session:
             obj, record_type = find_object_by_euid(session, semantic_id)
             if obj is None:
                 raise KeyError(f"unknown TapDB EUID: {semantic_id}")
-            return build_graph_payload(obj, record_type=str(record_type), service_name="marvain", depth=max_depth)
+            return build_graph_v2_payload(
+                obj, record_type=str(record_type), service_id="marvain", depth=max_depth, max_nodes=1_000,
+                lineage_reader=GraphLineageReader(session), tenant_scope=self.graph_scope,
+            )

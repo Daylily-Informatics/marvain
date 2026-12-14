@@ -25,7 +25,6 @@ def _load_app_module():
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
     os.environ.setdefault("ENVIRONMENT", "test")
-    os.environ.setdefault("SESSION_SECRET_KEY", "test-session-secret")
 
     for mod_name in ["api_app", "hub_api_app_round2_routes"]:
         sys.modules.pop(mod_name, None)
@@ -36,7 +35,9 @@ def _load_app_module():
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(mod)
     return mod
 

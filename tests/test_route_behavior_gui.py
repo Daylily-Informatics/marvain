@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
 import importlib.util
 import os
 import sys
@@ -51,11 +50,6 @@ def _load_gui_module() -> ModuleType:
     os.environ.setdefault("DB_NAME", "route_behavior")
     os.environ.setdefault("STAGE", "test")
     os.environ.setdefault("ENVIRONMENT", "test")
-    os.environ.setdefault("HTTPS_ENABLED", "false")
-    os.environ.setdefault("SESSION_SECRET_KEY", "route-behavior-session-secret")
-    os.environ.setdefault("COGNITO_DOMAIN", "auth.route-behavior.test")
-    os.environ.setdefault("COGNITO_APP_CLIENT_ID", "route-behavior-client")
-    os.environ.setdefault("COGNITO_REDIRECT_URI", "http://testserver/auth/callback")
     for module_name in ("api_app", "hub_api_app_for_route_behavior_gui"):
         sys.modules.pop(module_name, None)
     spec = importlib.util.spec_from_file_location(
@@ -65,7 +59,9 @@ def _load_gui_module() -> ModuleType:
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    from fakes.hub_auth import HUB_AUTH_ENV
+
+    with mock.patch.dict(os.environ, HUB_AUTH_ENV), mock.patch("boto3.client", return_value=mock.Mock()):
         spec.loader.exec_module(module)
     _cached_module = module
     return module
@@ -80,19 +76,8 @@ def gui_harness(monkeypatch: pytest.MonkeyPatch) -> GuiHarness:
     monkeypatch.setattr(sys.modules["api_app"], "_get_db", lambda: EmptyDb())
     monkeypatch.setattr(mod, "list_agents_for_user", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(mod, "list_spaces_for_user", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(
-        mod,
-        "_cfg",
-        dataclasses.replace(
-            mod._cfg,
-            cognito_domain="marvain-test.auth.us-west-2.amazoncognito.com",
-            cognito_user_pool_id="pool-route-behavior",
-            cognito_user_pool_client_id="client-route-behavior",
-            cognito_redirect_uri="http://testserver/auth/callback",
-        ),
-    )
     mod.app.dependency_overrides[mod.CANONICAL_USER_DEPENDENCY] = lambda: user
-    return GuiHarness(mod=mod, client=TestClient(mod.app, raise_server_exceptions=False))
+    return GuiHarness(mod=mod, client=TestClient(mod.app, base_url="https://testserver", raise_server_exceptions=False))
 
 
 def _assert_html(response: object) -> None:
@@ -169,8 +154,8 @@ def test_gui_my_health_denial(request: pytest.FixtureRequest, gui_harness: GuiHa
 def test_gui_login_success(request: pytest.FixtureRequest, gui_harness: GuiHarness) -> None:
     response = gui_harness.client.get("/login", follow_redirects=False)
 
-    assert response.status_code == 302
-    assert response.headers["location"].startswith("https://marvain-test.auth.us-west-2.amazoncognito.com/")
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("https://auth.example.test/oauth2/authorize?")
     record_http_evidence(request, surface="gui", method="GET", path="/login", kind="success", response=response)
 
 
