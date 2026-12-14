@@ -907,20 +907,25 @@ def scale_hosted_worker(*, ctx: Any, count: int) -> dict[str, Any]:
     return {"service": service["serviceName"], "desired": service["desiredCount"], "status": "stable"}
 
 
+def _stack_resources(cfn: Any, stack: str) -> dict[str, tuple[str, str]]:
+    return {
+        row["LogicalResourceId"]: (row["ResourceType"], row["PhysicalResourceId"])
+        for page in cfn.get_paginator("list_stack_resources").paginate(StackName=stack)
+        for row in page["StackResourceSummaries"]
+        if row["ResourceType"] in {
+            "AWS::IAM::Role", "AWS::Lambda::Function", "AWS::ApiGateway::RestApi",
+            "AWS::ApiGatewayV2::Api", "AWS::S3::Bucket", "AWS::Cognito::UserPool", "AWS::DynamoDB::Table",
+            "AWS::Lambda::EventSourceMapping", "AWS::ECS::Service", "AWS::Events::Rule",
+        }
+    }
+
+
 def deployment_resources(*, ctx: Any) -> dict[str, Any]:
     """Return exact stack resource identities for the administrator's deployment policy."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
     cfn = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("cloudformation")
-    resources = {}
-    for page in cfn.get_paginator("list_stack_resources").paginate(StackName=ctx.env.stack_name):
-        for row in page["StackResourceSummaries"]:
-            if row["ResourceType"] in {
-                "AWS::IAM::Role", "AWS::Lambda::Function", "AWS::ApiGateway::RestApi",
-                "AWS::ApiGatewayV2::Api", "AWS::S3::Bucket", "AWS::Cognito::UserPool", "AWS::DynamoDB::Table",
-                "AWS::Lambda::EventSourceMapping", "AWS::ECS::Service", "AWS::Events::Rule",
-            }:
-                resources[row["LogicalResourceId"]] = row["PhysicalResourceId"]
-    return {"stack": ctx.env.stack_name, "resources": resources}
+    resources = _stack_resources(cfn, ctx.env.stack_name)
+    return {"stack": ctx.env.stack_name, "resources": {k: v[1] for k, v in resources.items()}}
 
 
 def grant_operational_access(*, ctx: Any) -> dict[str, str]:
@@ -1084,6 +1089,74 @@ def migration_inputs(*, ctx: Any, execution_role_name: str, target_version: str)
         result["role_arn"] = role["Arn"]
         result["role_trust"] = role["AssumeRolePolicyDocument"]
     return result
+
+
+def await_cluster_snapshot(*, ctx: Any, snapshot: str) -> dict[str, str]:
+    """Finish the asynchronous provider operation referenced by a TapDB snapshot receipt."""
+    from marvain_cli.ops import aws_stack_outputs
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    outputs = aws_stack_outputs(ctx, dry_run=False)
+    cluster = outputs["DbClusterArn"].split(":cluster:")[-1]
+    rds = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds")
+    rds.get_waiter("db_cluster_snapshot_available").wait(
+        DBClusterIdentifier=cluster, DBClusterSnapshotIdentifier=snapshot,
+    )
+    return {"stack": ctx.env.stack_name, "cluster": cluster, "snapshot": snapshot, "status": "available"}
+
+
+def maintenance_inputs(*, ctx: Any) -> dict[str, Any]:
+    """Read provider recovery limits and the exact resumption settings for Marvain's write paths."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    stack = session.client("cloudformation").describe_stacks(StackName=ctx.env.stack_name)["Stacks"][0]
+    outputs = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}
+    rds = session.client("rds")
+    cluster = rds.describe_db_clusters(DBClusterIdentifier=outputs["DbClusterArn"].split(":cluster:")[-1])["DBClusters"][0]
+    baseline = {
+        k: cluster.get(k) for k in (
+            "DBClusterIdentifier", "DBClusterArn", "DbClusterResourceId", "Endpoint", "Status", "EngineVersion",
+            "DBClusterParameterGroup", "StorageEncrypted", "BackupRetentionPeriod",
+            "PreferredBackupWindow", "PreferredMaintenanceWindow", "PendingModifiedValues",
+            "ReplicationSourceIdentifier", "ReadReplicaIdentifiers", "GlobalClusterIdentifier",
+        )
+    }
+    for key in ("EarliestRestorableTime", "LatestRestorableTime"):
+        baseline[key] = cluster[key].isoformat() if key in cluster else None
+    instances = []
+    for member in cluster["DBClusterMembers"]:
+        instance = rds.describe_db_instances(DBInstanceIdentifier=member["DBInstanceIdentifier"])["DBInstances"][0]
+        instances.append({
+            "id": instance["DBInstanceIdentifier"], "writer": member["IsClusterWriter"],
+            "class": instance["DBInstanceClass"], "parameters": instance["DBParameterGroups"],
+            "state": instance["DBInstanceStatus"], "pending": instance["PendingModifiedValues"],
+        })
+    resources = _stack_resources(session.client("cloudformation"), stack["StackId"])
+    events, functions = session.client("events"), session.client("lambda")
+    rules, mappings, concurrency = {}, {}, {}
+    for logical_id, (kind, identifier) in resources.items():
+        if kind == "AWS::Events::Rule":
+            rules[logical_id] = events.describe_rule(Name=identifier)["State"]
+        elif kind == "AWS::Lambda::EventSourceMapping":
+            mapping = functions.get_event_source_mapping(UUID=identifier)
+            mappings[logical_id] = {"uuid": identifier, "state": mapping["State"], "queue": mapping["EventSourceArn"]}
+        elif kind == "AWS::Lambda::Function":
+            concurrency[logical_id] = functions.get_function_concurrency(FunctionName=identifier).get(
+                "ReservedConcurrentExecutions"
+            )
+    response = session.client("ecs").describe_services(
+        cluster=outputs["AgentWorkerClusterName"], services=[resources["AgentWorkerService"][1]]
+    )
+    if response.get("failures"):
+        raise ConfigError(f"Cannot read responder service: {response['failures']}")
+    worker = response["services"][0]
+    tag_names = {"Name", "SystemOwner", "BusinessOwner", "Project", "CostCenter", "DataClassification", "ComplianceScope"}
+    return {
+        "stack": stack["StackId"], "status": stack["StackStatus"], "cluster": baseline, "instances": instances,
+        "tags": {t["Key"]: t["Value"] for t in stack.get("Tags", []) + cluster.get("TagList", []) if t["Key"] in tag_names},
+        "rules": rules, "mappings": mappings, "reserved_concurrency": concurrency,
+        "responder": {k: worker[k] for k in ("serviceArn", "desiredCount", "runningCount", "taskDefinition")},
+    }
 
 
 def database_power(*, ctx: Any, action: str) -> dict[str, str]:

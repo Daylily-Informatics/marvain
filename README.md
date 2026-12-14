@@ -100,6 +100,36 @@ the supported Aurora writer patch. Manage the engine outside SAM.
    Use the CloudFormation disposition for deployment and the LiveKit room
    dispatch for routing. Keep the writer paused if the data cutover stops.
 
+### Maintenance and recovery
+
+Use the operator environment in [the Conda definition](environment.yaml).
+For an existing Marvain environment install the specified PostgreSQL 18.6
+package with Conda. This supplies TapDB's native backup and restore tools
+without replacing the workstation's other PostgreSQL installation.
+
+Run `marvain --json --config "$APP_CONFIG" --env "$ENVIRONMENT" --profile "$OPERATOR_PROFILE" --region "$REGION" deployment maintenance-inputs`
+before maintenance. Save the JSON privately with the change record. It
+includes Aurora recovery times in UTC, the writer and parameter groups,
+enabled schedules, queue mappings, Lambda concurrency and responder count.
+A null concurrency means unreserved. Restoring it to zero would leave the
+function paused.
+
+With the operator's explicit AWS config and profile, select the source cluster
+in TapDB's provider snapshot settings and use `tapdb --config "$SOURCE_CONFIG" --json backup create --class provider-snapshot`.
+Preserve the receipt and pass its returned snapshot identifier to
+`marvain deployment await-snapshot --snapshot "$SNAPSHOT_ID"` using the same
+stack, profile and region. The RDS waiter reports when the asynchronous
+snapshot is available. Live snapshots do not contain later writes.
+
+Keep external recovery evidence, quiesce producers and drain work before a
+final capture. Use the [TapDB migration procedure](https://github.com/Daylily-Informatics/daylily-tapdb/blob/16.0.0/docs/operator-migrations.md)
+for the logical backup, native fences and historical adoption. An Aurora
+major upgrade cannot be reverted in place. Restoring a snapshot creates a
+separate cluster. Keep the original protected and reconcile identifiers
+issued since that recovery point before resuming any writer. Restore only
+the consumers, schedules, responder count and entry points that were active
+in the maintenance record.
+
 ## Implementation Status
 
 Current implementation status is generated from repository checks in

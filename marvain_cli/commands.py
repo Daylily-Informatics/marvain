@@ -574,6 +574,30 @@ def deployment_migration_inputs(
         raise Exit(code=1)
 
 
+def deployment_await_snapshot(snapshot: str = Option(..., "--snapshot")) -> None:
+    """Wait for RDS to finish a pending Marvain cluster snapshot."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import await_cluster_snapshot
+
+    try:
+        _json(await_cluster_snapshot(ctx=_load(), snapshot=snapshot))
+    except (BotoCoreError, ClientError, ConfigError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_maintenance_inputs() -> None:
+    """Capture Aurora recovery settings, writer resources and original service states without pausing traffic."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import maintenance_inputs
+
+    try:
+        _json(maintenance_inputs(ctx=_load()))
+    except (BotoCoreError, ClientError, ConfigError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
 def deployment_database_power(action: str = Option(..., "--action", help="start, stop or status")) -> None:
     """Start, temporarily stop or read the state of the selected Aurora cluster."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1456,6 +1480,8 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("builder-power-state", deployment_builder_power_state, required_policy(supports_json=True)),
             ("worker-scale", deployment_worker_scale, required_policy(mutates_state=True, long_running=True, supports_json=True)),
             ("database-power", deployment_database_power, required_policy(mutates_state=True, supports_json=True)),
+            ("await-snapshot", deployment_await_snapshot, required_policy(supports_json=True, long_running=True)),
+            ("maintenance-inputs", deployment_maintenance_inputs, required_policy(supports_json=True)),
             ("migration-inputs", deployment_migration_inputs, required_policy(supports_json=True)),
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
             ("inventory-failures", deployment_inventory_failures, required_policy(supports_json=True)),
