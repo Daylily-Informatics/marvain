@@ -69,7 +69,8 @@ operator = policy(
     allow("lambda:ListEventSourceMappings lambda:GetFunctionConfiguration lambda:GetEventSourceMapping", "*",REGIONAL),
     allow("cognito-idp:ListUsers cognito-idp:DescribeUserPool",arn("cognito-idp","userpool/*")),
     allow("ecs:Describe* ecs:UpdateService ecs:ListTasks logs:GetLogEvents logs:FilterLogEvents logs:DescribeLogStreams",
-          [arn("ecs","service/marvain4-prod-*/*"),arn("ecs","cluster/marvain4-prod-*"),arn("logs","log-group:*marvain4-prod-*")]),
+          [arn("ecs","service/marvain4-prod-*/*"),arn("ecs","cluster/marvain4-prod-*"),arn("logs","log-group:*marvain4-prod-*"),
+           arn("logs","log-group:/aws/ecs/marvain4-prod/agent-worker/*")]),
     allow("ec2:StartInstances ec2:StopInstances",arn("ec2","instance/*"),
           {"StringEquals":{"ec2:ResourceTag/Name":PREFIX+"-release-prerequisites-builder"}}),
 )
