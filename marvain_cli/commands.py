@@ -1479,6 +1479,7 @@ def members_revoke(
 
 def cognito_create_user_cmd(
     email: str = Argument(..., help="Email address for the new user"),
+    invite: bool = Option(False, "--invite", help="Have Cognito email the temporary password to the user."),
     password_stdin: bool = Option(
         False,
         "--password-stdin",
@@ -1486,20 +1487,22 @@ def cognito_create_user_cmd(
     ),
 ) -> CommandPlan:
     """Create a Cognito user."""
+    if invite and password_stdin:
+        raise ClickException("Choose an invitation or a preset password")
     ctx = _load()
 
     def create() -> None:
         password = read_password_stdin() if password_stdin else None
-        user = cognito_create_user(ctx, email=email, temporary_password=None, dry_run=False)
+        user = cognito_create_user(ctx, email=email, temporary_password=None, suppress_invite=not invite, dry_run=False)
         if password is not None:
             cognito_set_password(ctx, email=email, password=password, permanent=True, dry_run=False)
         _json(user)
 
     if get_context().dry_run:
-        cognito_create_user(ctx, email=email, temporary_password=None, dry_run=True)
+        cognito_create_user(ctx, email=email, temporary_password=None, suppress_invite=not invite, dry_run=True)
         if password_stdin:
             cognito_set_password(ctx, email=email, password="", permanent=True, dry_run=True)
-    return Plan(create, {"Create user": email, "Set password": password_stdin})
+    return Plan(create, {"Create user": email, "Set password": password_stdin, "Email invitation": invite})
 
 
 def cognito_set_password_cmd(
