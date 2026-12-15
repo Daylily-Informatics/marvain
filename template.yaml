@@ -1052,7 +1052,10 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
-      LogGroupName: !Sub /aws/ecs/${AWS::StackName}/agent-worker
+      LogGroupName: !Join
+        - '/'
+        - - !Sub '/aws/ecs/${AWS::StackName}/agent-worker'
+          - !Select [2, !Split ['/', !Ref 'AWS::StackId']]
       RetentionInDays: 30
 
   AgentWorkerTaskDefinition:

@@ -737,7 +737,7 @@ def sam_deploy(ctx: Ctx, *, dry_run: bool, guided: bool, no_confirm: bool = Fals
         MARVAIN_PROJECT_TAG,
     ]
     if preserve_failed_create:
-        cmd.extend(["--on-failure", "DO_NOTHING"])
+        cmd.append("--disable-rollback")
     if execution_role_arn is not None:
         cmd.extend(["--role-arn", execution_role_arn])
     if guided:
