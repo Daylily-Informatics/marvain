@@ -148,8 +148,14 @@ if __name__ == "__main__":
         raise SystemExit("Wrong AWS account")
     iam = session.client("iam")
     if args.operation == "builder-ssh":
-        iam.put_role_policy(RoleName=ROLE, PolicyName="MarvainBuilderSSH",
-                            PolicyDocument=builder_ssh_policy(args.builder_instance_id))
+        # The deployment role has exhausted its aggregate inline policy allowance.
+        # Keep this grant separate from the stack permissions and scoped to one builder.
+        grant = iam.create_policy(
+            PolicyName=f"{ROLE}-ssh-{args.builder_instance_id}",
+            PolicyDocument=builder_ssh_policy(args.builder_instance_id),
+            Description="Marvain release builder SSH via Session Manager and the caller's own channel.",
+        )
+        iam.attach_role_policy(RoleName=ROLE, PolicyArn=grant["Policy"]["Arn"])
         raise SystemExit(0)
     if args.operation == "create":
         iam.create_policy(PolicyName=PREFIX+"-lambda-boundary",PolicyDocument=runtime)
