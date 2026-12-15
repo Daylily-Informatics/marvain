@@ -992,6 +992,7 @@ def build() -> CommandPlan:
 
 
 def deploy(
+    preserve_failed_create: bool = Option(False, "--preserve-failed-create", help="Keep a failed first deployment available for an in-place repair."),
     guided: bool = Option(True, "--guided/--no-guided", help="Use SAM guided deploy"),
     no_confirm: bool = Option(False, "--no-confirm", help="Skip changeset confirmation"),
     prebuilt_template: str | None = Option(None, "--prebuilt-template", help="Absolute path to the selected SAM-built template."),
@@ -1002,6 +1003,7 @@ def deploy(
     """Deploy the SAM application."""
     return _plan_operation(
         sam_deploy, _load(), guided=guided, no_confirm=no_confirm, prebuilt_template=prebuilt_template,
+        preserve_failed_create=preserve_failed_create,
         execution_role_arn=execution_role_arn,
     )
 

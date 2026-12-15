@@ -646,6 +646,7 @@ def sam_build(ctx: Ctx, *, dry_run: bool) -> int:
 
 
 def sam_deploy(ctx: Ctx, *, dry_run: bool, guided: bool, no_confirm: bool = False,
+               preserve_failed_create: bool = False,
                prebuilt_template: str | None = None, execution_role_arn: str | None = None) -> int:
     rc = _conda_preflight(enforce=not dry_run)
     if rc != 0:
@@ -735,6 +736,8 @@ def sam_deploy(ctx: Ctx, *, dry_run: bool, guided: bool, no_confirm: bool = Fals
         "--tags",
         MARVAIN_PROJECT_TAG,
     ]
+    if preserve_failed_create:
+        cmd.extend(["--on-failure", "DO_NOTHING"])
     if execution_role_arn is not None:
         cmd.extend(["--role-arn", execution_role_arn])
     if guided:
