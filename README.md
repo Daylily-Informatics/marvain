@@ -636,3 +636,30 @@ For a new database, use the login stage for both the operational and TapDB
 runtime credentials. Apply operational grants only to `marvain_operational`.
 Use the TapDB login for schema and seed. Keep the responder count at zero
 until the new worker token is bound to the agent.
+
+For an update, run `marvain deployment release-baseline --destination "$PRIVATE_RECORD"`
+with the selected Virginia configuration. Use a new absolute filename outside
+Git. The private record includes the original stack template, parameters,
+responder revision and Aurora recovery window. Keep the previous packaged
+release and distinguish the active revision from a user acceptance receipt.
+
+Use `marvain deployment builder-access` for the instance and SSH ingress.
+For a builder with Session Manager enabled, the administrator can authorize
+`builder-ssh --builder-instance-id "$BUILDER_ID"` in the
+[Daylily provisioning script](infrastructure/daylily_operator.py). This targets
+a single instance and the operator's own session. It leaves inbound rules intact.
+Use the [AWS Session Manager SSH transport](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-getting-started-enable-ssh-connections.html)
+with OpenSSH's ProxyCommand set to
+`marvain --config "$MARVAIN_CONFIG" --env prod deployment builder-ssh-transport`.
+Keep the existing trusted host key and operator SSH identity. Run the release
+build as ubuntu in a named tmux session on the selected builder.
+
+For the first research release, build and publish the tagged bundle before
+applying [the additive database changes](docs/research.md#deployment-and-recovery).
+Seed from that tag with `marvain deployment initialize-canonical` using the
+existing operator and runtime identities and `--stage seed --no-overwrite`.
+Use the staged digest configuration with
+`marvain deploy --no-guided --prebuilt-template "$SAM_TEMPLATE"` under the
+Virginia operator session. Record the CloudFormation outcome before adopting
+the new image parameters. Stop the dedicated builder when finished. Source
+enrollments and delivery permissions are separate decisions.

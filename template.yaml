@@ -628,6 +628,7 @@ Resources:
     Type: AWS::Serverless::LayerVersion
     Properties:
       LayerName: !Sub ${AWS::StackName}-shared
+      RetentionPolicy: Retain
       ContentUri: layers/shared/
       CompatibleRuntimes:
         - python3.12
@@ -856,6 +857,7 @@ Resources:
               Resource:
                 - !Ref OperationalDbSecretArn
                 - !Ref MarvainV4BindingsSecretArn
+                - !If [HasBriefPush, !Ref MarvainBriefPushSecretArn, !Ref AWS::NoValue]
                 - !Ref TapdbRuntimeSecretArn
                 - !Ref AdminApiKeySecret
                 - !Ref OpenAICredentialsSecretArn
@@ -1105,6 +1107,7 @@ Resources:
 
   AgentWorkerTaskDefinition:
     Type: AWS::ECS::TaskDefinition
+    UpdateReplacePolicy: Retain
     Properties:
       Family: !Sub ${AWS::StackName}-agent-worker
       Tags:

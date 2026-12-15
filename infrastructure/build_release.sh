@@ -26,6 +26,9 @@ marvain --json deployment publish-image --target-profile marvain-builder --targe
   --release-version ${release} --source-dir /home/ubuntu/marvain-${release} --image-kind recognition \
   > /home/ubuntu/marvain-${release}-recognition-build.log 2>&1
 marvain --profile marvain-builder config init --write /home/ubuntu/marvain-${release}-build.yaml --env prod --region "$AWS_REGION" --stack marvain4-prod
+# Package the canonical template pack at the Lambda layer path from this same release.
+mkdir -p layers/shared/tapdb_templates
+cp -R tapdb_templates/. layers/shared/tapdb_templates/
 marvain --config /home/ubuntu/marvain-${release}-build.yaml --env prod --profile marvain-builder --region "$AWS_REGION" build \
   > /home/ubuntu/marvain-${release}-sam-build.log 2>&1
 tar -czf /home/ubuntu/marvain-${release}-sam-build.tar.gz .aws-sam/build layers/shared

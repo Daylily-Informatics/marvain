@@ -119,15 +119,38 @@ infra = policy(
 )
 
 
+def builder_ssh_policy(instance_id):
+    """Restrict the operator to SSH with the builder's existing host and user keys."""
+    import re
+
+    if not re.fullmatch(r"i-[0-9a-f]{17}", instance_id):
+        raise ValueError("An exact release builder instance ID is required")
+    return policy(
+        allow("ssm:StartSession", [
+            arn("ec2", "instance/" + instance_id),
+            f"arn:aws:ssm:{REGION}::document/AWS-StartSSHSession",
+        ]),
+        allow("ssmmessages:OpenDataChannel", arn("ssm", "session/*"),
+              {"StringEquals": {"ssm:resourceTag/aws:ssmmessages:session-id": "${aws:userid}"}}),
+    )
+
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation",choices=["create","update","stages"])
+    parser.add_argument("operation",choices=["create","update","stages","builder-ssh"])
+    parser.add_argument("--builder-instance-id")
     args = parser.parse_args()
+    if (args.operation == "builder-ssh") != bool(args.builder_instance_id):
+        parser.error("--builder-instance-id is required only for builder-ssh")
     session = boto3.Session(profile_name="daylily",region_name=REGION)
     if session.client("sts").get_caller_identity()["Account"] != ACCOUNT:
         raise SystemExit("Wrong AWS account")
     iam = session.client("iam")
+    if args.operation == "builder-ssh":
+        iam.put_role_policy(RoleName=ROLE, PolicyName="MarvainBuilderSSH",
+                            PolicyDocument=builder_ssh_policy(args.builder_instance_id))
+        raise SystemExit(0)
     if args.operation == "create":
         iam.create_policy(PolicyName=PREFIX+"-lambda-boundary",PolicyDocument=runtime)
         trust = policy(dict(Effect="Allow",Principal={"AWS":IAM+":user/daylily-service-2"},Action="sts:AssumeRole"))

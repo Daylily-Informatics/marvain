@@ -20,6 +20,7 @@ dependencies = [
   "insightface",
   "itsdangerous",
   "jinja2",
+  "jsonschema",
   "livekit-agents[openai]",
   "livekit-plugins-noise-cancellation",
   "mangum",

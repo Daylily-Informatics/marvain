@@ -431,6 +431,43 @@ def deployment_stop_builder() -> None:
         raise ClickException(str(exc)) from exc
 
 
+def deployment_builder_ssh_transport() -> None:
+    """Open the selected builder's SSH stream for an OpenSSH ProxyCommand."""
+    from marvain_cli.deployment import builder_ssh_transport
+
+    try:
+        builder_ssh_transport(ctx=_load())
+    except (ConfigError, OSError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_builder_access() -> None:
+    """Show the selected EC2 builder SSH endpoint, key name and allowed operator CIDRs."""
+    from marvain_cli.deployment import builder_access
+
+    try:
+        _json(builder_access(ctx=_load()))
+    except (ConfigError, OSError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
+def deployment_release_baseline(destination: Path = Option(..., "--destination")) -> CommandPlan:
+    """Record current recovery inputs privately before deploying a new revision."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import release_baseline
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _json(release_baseline(ctx=ctx, destination=destination))
+        except (BotoCoreError, ClientError, ConfigError, OSError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "destination": str(destination)})
+
+
 def deployment_builder_power_state() -> None:
     """Read the selected builder's current EC2 lifecycle state."""
     from marvain_cli.deployment import builder_power_state
@@ -1737,6 +1774,10 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("room-dispatches", deployment_room_dispatches, required_policy(supports_json=True)),
             ("start-builder", deployment_start_builder, required_policy(mutates_state=True, supports_json=True)),
             ("stop-builder", deployment_stop_builder, required_policy(mutates_state=True, supports_json=True)),
+            ("builder-ssh-transport", deployment_builder_ssh_transport, required_policy()),
+            ("builder-access", deployment_builder_access, required_policy(supports_json=True)),
+            ("release-baseline", deployment_release_baseline,
+             required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("builder-power-state", deployment_builder_power_state, required_policy(supports_json=True)),
             ("worker-scale", deployment_worker_scale, required_policy(mutates_state=True, long_running=True, supports_json=True)),
             ("database-power", deployment_database_power, required_policy(mutates_state=True, supports_json=True)),

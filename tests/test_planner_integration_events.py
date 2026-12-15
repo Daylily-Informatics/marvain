@@ -29,27 +29,14 @@ def _load_planner_handler_module():
     os.environ.setdefault("DB_NAME", "dummy")
     os.environ.setdefault("STAGE", "test")
 
-    package_name = "planner_handler_for_tests"
-    for mod_name in [package_name, f"{package_name}.validation", f"{package_name}.handler"]:
-        sys.modules.pop(mod_name, None)
-
-    package_mod = types.ModuleType(package_name)
-    package_mod.__path__ = [str(planner_dir)]
-    sys.modules[package_name] = package_mod
-
-    validation_py = planner_dir / "validation.py"
-    validation_spec = importlib.util.spec_from_file_location(f"{package_name}.validation", validation_py)
-    assert validation_spec and validation_spec.loader
-    validation_mod = importlib.util.module_from_spec(validation_spec)
-    sys.modules[validation_spec.name] = validation_mod
-    validation_spec.loader.exec_module(validation_mod)
-
+    # Mirror Lambda's flat CodeUri instead of creating a Python package that does not ship.
     handler_py = planner_dir / "handler.py"
-    handler_spec = importlib.util.spec_from_file_location(f"{package_name}.handler", handler_py)
+    handler_spec = importlib.util.spec_from_file_location("planner_handler_for_tests", handler_py)
     assert handler_spec and handler_spec.loader
     handler_mod = importlib.util.module_from_spec(handler_spec)
-    sys.modules[handler_spec.name] = handler_mod
-    with mock.patch("boto3.client", return_value=mock.Mock()):
+    with mock.patch.object(sys, "path", [str(planner_dir), *sys.path]), mock.patch.dict(sys.modules), \
+            mock.patch("boto3.client", return_value=mock.Mock()):
+        sys.modules.pop("validation", None)
         handler_spec.loader.exec_module(handler_mod)
     return handler_mod
 

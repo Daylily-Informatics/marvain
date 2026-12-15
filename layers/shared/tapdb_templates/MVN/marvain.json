@@ -881,6 +881,94 @@
         ],
         "instantiation_layouts": []
       }
+    },
+    {
+      "name": "Marvain Research Grant",
+      "polymorphic_discriminator": "generic_template",
+      "category": "marvain",
+      "type": "research",
+      "subtype": "grant",
+      "version": "1.0",
+      "instance_prefix": "MVN",
+      "is_singleton": false,
+      "bstatus": "active",
+      "json_addl": {
+        "description": "Source authority snapshot for a specific principal and purpose.",
+        "default_status": "recorded",
+        "properties": {
+          "lifecycle_state": "recorded"
+        },
+        "allowed_lifecycle_states": [
+          "recorded"
+        ],
+        "instantiation_layouts": []
+      }
+    },
+    {
+      "name": "Marvain Research Revision",
+      "polymorphic_discriminator": "generic_template",
+      "category": "marvain",
+      "type": "research",
+      "subtype": "revision",
+      "version": "1.0",
+      "instance_prefix": "MVN",
+      "is_singleton": false,
+      "bstatus": "active",
+      "json_addl": {
+        "description": "A source revision with immutable archive and origin references.",
+        "default_status": "recorded",
+        "properties": {
+          "lifecycle_state": "recorded"
+        },
+        "allowed_lifecycle_states": [
+          "recorded"
+        ],
+        "instantiation_layouts": []
+      }
+    },
+    {
+      "name": "Marvain Research Claim",
+      "polymorphic_discriminator": "generic_template",
+      "category": "marvain",
+      "type": "research",
+      "subtype": "claim",
+      "version": "1.0",
+      "instance_prefix": "MVN",
+      "is_singleton": false,
+      "bstatus": "active",
+      "json_addl": {
+        "description": "An attributed statement, inference or correction citing specific evidence.",
+        "default_status": "recorded",
+        "properties": {
+          "lifecycle_state": "recorded"
+        },
+        "allowed_lifecycle_states": [
+          "recorded"
+        ],
+        "instantiation_layouts": []
+      }
+    },
+    {
+      "name": "Marvain Research Brief",
+      "polymorphic_discriminator": "generic_template",
+      "category": "marvain",
+      "type": "research",
+      "subtype": "brief",
+      "version": "1.0",
+      "instance_prefix": "MVN",
+      "is_singleton": false,
+      "bstatus": "active",
+      "json_addl": {
+        "description": "An unsent research result, audience and its supporting claims.",
+        "default_status": "recorded",
+        "properties": {
+          "lifecycle_state": "recorded"
+        },
+        "allowed_lifecycle_states": [
+          "recorded"
+        ],
+        "instantiation_layouts": []
+      }
     }
   ]
 }

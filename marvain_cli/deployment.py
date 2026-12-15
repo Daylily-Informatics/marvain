@@ -1860,6 +1860,77 @@ def stop_builder(*, ctx: Any) -> dict[str, str]:
             "current_state": stopped["CurrentState"]["Name"]}
 
 
+def builder_ssh_transport(*, ctx: Any) -> None:
+    """Run the Session Manager SSH transport for the selected builder. SSH handles keys and host trust."""
+    import os
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    instance = ctx.env.raw["deployment"]["builder_instance_id"]
+    if not re.fullmatch(r"i-[a-f0-9]{17}", instance):
+        raise ConfigError("An exact release builder instance ID is required")
+    os.execlp("aws", "aws", "--profile", ctx.env.aws_profile, "--region", ctx.env.aws_region,
+              "ssm", "start-session", "--target", instance, "--document-name", "AWS-StartSSHSession",
+              "--parameters", "portNumber=22")
+
+
+def builder_access(*, ctx: Any) -> dict[str, Any]:
+    """Diagnose the selected builder's SSH route, without reading key material or user data."""
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    deployment = ctx.env.raw["deployment"]
+    ec2 = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("ec2")
+    instance_id = deployment["builder_instance_id"]
+    instance = ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][0]["Instances"][0]
+    groups = ec2.describe_security_groups(GroupIds=[g["GroupId"] for g in instance["SecurityGroups"]])
+    return {
+        "instance_id": instance_id, "state": instance["State"]["Name"], "public_ip": instance.get("PublicIpAddress"),
+        "key": instance["KeyName"], "access": [
+            {"group": group["GroupId"], "operator_ipv4": network["CidrIp"]}
+            for group in groups["SecurityGroups"] for rule in group["IpPermissions"]
+            if rule["IpProtocol"] == "tcp" and rule["FromPort"] == rule["ToPort"] == 22
+            for network in rule["IpRanges"]
+        ],
+    }
+
+
+def release_baseline(*, ctx: Any, destination: Path) -> dict[str, Any]:
+    """Keep a private recovery record of the original stack template and service selections."""
+    import os
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    if not destination.is_absolute():
+        raise ConfigError("Provide an absolute path for the private release record")
+    session = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region)
+    cfn = session.client("cloudformation")
+    stack = cfn.describe_stacks(StackName=ctx.env.stack_name)["Stacks"][0]
+    template = cfn.get_template(StackName=stack["StackId"], TemplateStage="Original")["TemplateBody"]
+    outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+    params = {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]}
+    active = session.client("ecs").describe_services(
+        cluster=outputs["AgentWorkerClusterName"], services=[outputs["AgentWorkerServiceName"]])
+    if active["failures"]:
+        raise ConfigError(f"Responder unavailable: {active['failures']}")
+    service = active["services"][0]
+    db = session.client("rds").describe_db_clusters(
+        DBClusterIdentifier=outputs["MarvainAuroraClusterIdentifier"])["DBClusters"][0]
+    baseline = {
+        "stack": stack["StackId"], "last_update": stack.get("LastUpdatedTime"), "role": stack.get("RoleARN"),
+        "worker_version": params["AgentWorkerVersion"], "worker_image": params["AgentWorkerImageUri"],
+        "recognition_image": params["RecognitionImageUri"],
+        "responder": {k: service[k] for k in ("serviceArn", "desiredCount", "runningCount", "taskDefinition")},
+        "aurora": {k: db.get(k) for k in ("DBClusterIdentifier", "Status", "EngineVersion",
+                                           "BackupRetentionPeriod", "LatestRestorableTime")},
+    }
+    configured = ctx.env.raw["sam"]["parameter_overrides"]
+    baseline["changed_parameter_names"] = sorted(k for k, v in configured.items() if str(v) != params.get(k))
+    if baseline["last_update"] is not None:
+        baseline["last_update"] = baseline["last_update"].isoformat()
+    if baseline["aurora"]["LatestRestorableTime"] is not None:
+        baseline["aurora"]["LatestRestorableTime"] = baseline["aurora"]["LatestRestorableTime"].isoformat()
+    with os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+        json.dump({**baseline, "parameters": params, "template": template}, stream, default=str, indent=2)
+    return {**baseline, "record": str(destination)}
+
+
 def builder_power_state(*, ctx: Any) -> dict[str, str]:
     """Read lifecycle state for the selected dedicated builder instance."""
     _require_operator(ctx.env.aws_profile, ctx.env.aws_region)

@@ -1,2 +1,2 @@
-# No third-party deps except shared contracts validation.
+jsonschema
 pydantic
