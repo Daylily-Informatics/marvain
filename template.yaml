@@ -399,6 +399,7 @@ Resources:
     Type: AWS::RDS::DBCluster
     Properties:
       Engine: aurora-postgresql
+      EngineVersion: "18.6"
       DatabaseName: !Ref DbName
       DBSubnetGroupName: !Ref DbSubnetGroup
       VpcSecurityGroupIds:
@@ -682,6 +683,7 @@ Resources:
   DogRecognitionWorkflow:
     Type: AWS::Serverless::StateMachine
     Properties:
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AWS::StackName}-lambda-boundary'
       Name: !Sub ${AWS::StackName}-dog-recognition
       Type: STANDARD
       Definition:
@@ -998,6 +1000,7 @@ Resources:
   AgentWorkerExecutionRole:
     Type: AWS::IAM::Role
     Properties:
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AWS::StackName}-lambda-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1025,6 +1028,7 @@ Resources:
   AgentWorkerTaskRole:
     Type: AWS::IAM::Role
     Properties:
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AWS::StackName}-lambda-boundary'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:

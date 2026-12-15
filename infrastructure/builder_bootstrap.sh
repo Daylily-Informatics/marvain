@@ -10,6 +10,6 @@ sudo -u ubuntu bash /tmp/marvain-miniforge.sh -b -p /home/ubuntu/miniforge3
 rm /tmp/marvain-miniforge.sh
 printf '\nexport PATH="/home/ubuntu/miniforge3/bin:$PATH"\n' >> /home/ubuntu/.bashrc
 install -d -m 700 -o ubuntu -g ubuntu /home/ubuntu/.aws
-printf '[profile marvain-builder]\nrole_arn = __BUILDER_ROLE_ARN__\ncredential_source = Ec2InstanceMetadata\nregion = us-east-2\n' > /home/ubuntu/.aws/config
+printf '[profile marvain-builder]\nrole_arn = __BUILDER_ROLE_ARN__\ncredential_source = Ec2InstanceMetadata\nregion = __BUILDER_REGION__\n' > /home/ubuntu/.aws/config
 chown ubuntu:ubuntu /home/ubuntu/.aws/config
 chmod 600 /home/ubuntu/.aws/config

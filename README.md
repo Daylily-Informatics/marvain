@@ -63,7 +63,7 @@ Use a personal PlatformPowerUser profile for Ohio operator commands. Pass
 the explicit config, environment, profile and region on every invocation.
 Use the database owner's native TapDB 16 operator environment and the
 historical registries for adoption. Require PostgreSQL 18.6 tools and
-the supported Aurora writer patch. Manage the engine outside SAM.
+the supported Aurora writer patch. Fresh stacks select Aurora PostgreSQL 18.6. Manage existing engine upgrades separately.
 
 Follow the [in-place migration guide](https://github.com/Daylily-Informatics/daylily-tapdb/blob/39704d4/docs/marvain-migration-to-16.md)
 for the exact operator commands. This installation uses a shared, explicitly
@@ -102,11 +102,11 @@ The operator's local configuration path must never become the hosted identity.
    Dot stays disabled unless separately provisioned. Enabling it needs
    an independent tenant binding and transport login, plus explicit grants on
    the two Dot event tables for the service and writer.
-4. Build from an exported numeric tag on the approved Ohio EC2 host. Activate the
+4. Build from an exported numeric tag on the approved regional EC2 host. Activate the
    tagged tree at `/home/ubuntu/marvain-$RELEASE` and run the maintained
-   [release script](infrastructure/build_ohio_release.sh) in an ubuntu tmux
-   session with the tag, instance ID, builder role ARN, worker repository URI
-   and recognition repository URI in that order. It publishes both images and
+   [release script](infrastructure/build_release.sh) in an ubuntu tmux
+   session with the tag, instance ID, builder role ARN, worker repository URI,
+   recognition repository URI and explicit AWS region in that order. It publishes both images and
    packages SAM. The builder needs no database credentials.
 5. Use `marvain deployment prepare-release-config` with both published
    digest URIs, version, runtime secret ARNs and TapDB username. It writes
@@ -345,7 +345,7 @@ use its [preserved migration procedure](https://github.com/Daylily-Informatics/d
 with the original issuance profile and a reviewed runtime binding.
 `marvain init tapdb` uses `MARVAIN_TAPDB_OPERATOR_CONFIG_PATH` on the
 operator host. For fresh databases only, the hosted builder command `marvain deployment initialize-canonical`
-accepts `--stage schema` or `--stage seed`. For Dot’s dedicated principal,
+uses `--stage login`, `--stage schema` and `--stage seed` in order. For Dot’s dedicated principal,
 pass `--dot-tenant-id` with its binding’s exact agent UUID.
 
 ## Repo layout
@@ -614,3 +614,18 @@ python -m worker
 ## AND
 
 - I'd like marvain to be able to manage other agents on my and its behalf. 
+
+### Daylily Virginia deployment
+
+Use the dedicated `marvain-daylily` profile in `us-east-1` for `marvain4-prod`.
+The Daylily administrator provisions [the deployment role](infrastructure/daylily_operator.py)
+once. The profile assumes that role from `daylily-service`. The deployment uses
+CloudFormation with the operator session and a runtime permissions boundary.
+Keep the builder and provider credentials in the same account and region.
+Run `marvain deployment update-builder-stack` to apply a corrected prerequisite
+template after a failed resource creation. Use the builder outputs for the
+tagged release and pass the region as the final build argument.
+For a new database, use the login stage for both the operational and TapDB
+runtime credentials. Apply operational grants only to `marvain_operational`.
+Use the TapDB login for schema and seed. Keep the responder count at zero
+until the new worker token is bound to the agent.

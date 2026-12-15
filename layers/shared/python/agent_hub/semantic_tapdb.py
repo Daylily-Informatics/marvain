@@ -315,6 +315,17 @@ def adopt_writer_results(
     }
 
 
+def bootstrap_aurora_login(*, config_path: Path, cluster: str, profile: str, region: str) -> None:
+    """Create the dedicated runtime login through TapDB's constrained operator."""
+    from daylily_tapdb.runtime_principal import bootstrap_runtime_principal
+
+    cfg = _marvain_operator_config(config_path=config_path, cluster=cluster, profile=profile, region=region)
+    try:
+        bootstrap_runtime_principal(cfg, apply=True)
+    except Exception as exc:
+        raise RuntimeError(f"TapDB login bootstrap failed ({type(exc).__name__})") from None
+
+
 def initialize_aurora_schema(*, config_path: Path) -> None:
     """TapDB owns schema, fresh baseline, issuer and runtime grants in one operation."""
     from daylily_tapdb.cli.context import request_config_path

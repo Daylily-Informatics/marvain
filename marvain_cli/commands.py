@@ -347,6 +347,7 @@ def deployment_bootstrap_network_status() -> None:
 
 
 class CanonicalStage(str, Enum):
+    login = "login"
     schema = "schema"
     seed = "seed"
 
@@ -859,10 +860,10 @@ def deployment_database_schedule(
         raise ClickException(str(exc)) from exc
 
 
-def deployment_recognition_repository() -> None:
-    """Add recognition image storage to the selected existing prerequisites."""
-    from marvain_cli.deployment import prepare_recognition_repository
-    _json(prepare_recognition_repository(ctx=_load()))
+def deployment_update_builder() -> None:
+    """Apply the release prerequisites to the existing builder stack."""
+    from marvain_cli.deployment import update_builder_stack
+    _json(update_builder_stack(ctx=_load()))
 
 
 def deployment_browser_activation(
@@ -1758,7 +1759,7 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("prepare-release-config", deployment_prepare_release_config,
              required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("set-parameter", deployment_set_parameter, required_policy(mutates_state=True), apply_plan),
-            ("prepare-recognition-repository", deployment_recognition_repository, required_policy(mutates_state=True, supports_json=True)),
+            ("update-builder-stack", deployment_update_builder, required_policy(mutates_state=True, supports_json=True)),
             ("browser-activation", deployment_browser_activation, required_policy(mutates_state=True, supports_json=True)),
             ("set-packaging-bucket", deployment_set_packaging_bucket, required_policy(mutates_state=True), apply_plan),
         ],

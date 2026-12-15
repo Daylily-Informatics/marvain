@@ -15,6 +15,10 @@ Parameters:
   BuilderUserData:
     Type: String
     Description: Inspectable builder bootstrap script.
+Mappings:
+  BuilderRegion:
+    us-east-1: {InstanceType: m4.xlarge}
+    us-east-2: {InstanceType: t3.xlarge}
 Resources:
   BuilderVpc:
     Type: AWS::EC2::VPC
@@ -90,6 +94,7 @@ Resources:
   BuilderRole:
     Type: AWS::IAM::Role
     Properties:
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/marvain4-prod-lambda-boundary'
       RoleName: !Sub '${AWS::StackName}-builder-role'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -138,7 +143,7 @@ Resources:
     DependsOn: PublicRoute
     Properties:
       ImageId: !Ref BuilderImageId
-      InstanceType: t3.xlarge
+      InstanceType: !FindInMap [BuilderRegion, !Ref 'AWS::Region', InstanceType]
       KeyName: !Ref BuilderKeyPair
       SubnetId: !Ref BuilderSubnet
       SecurityGroupIds: [!Ref BuilderSecurityGroup]

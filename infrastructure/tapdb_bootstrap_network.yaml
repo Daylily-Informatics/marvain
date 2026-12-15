@@ -9,6 +9,7 @@ Parameters:
   AuroraSecurityGroupId: {Type: 'AWS::EC2::SecurityGroup::Id'}
   BuilderRoleName: {Type: String}
   AuroraSecretArn: {Type: String, MinLength: 1}
+  OperationalSecretArn: {Type: String}
   TapdbRuntimeSecretArn: {Type: String, MinLength: 1}
 Resources:
   BootstrapPeering:
@@ -52,6 +53,7 @@ Resources:
             Resource:
               - !Ref AuroraSecretArn
               - !Ref TapdbRuntimeSecretArn
+              - !Ref OperationalSecretArn
 Outputs:
   PeeringId: {Value: !Ref BootstrapPeering}
   BuilderSecurityGroupId: {Value: !Ref BuilderSecurityGroupId}
