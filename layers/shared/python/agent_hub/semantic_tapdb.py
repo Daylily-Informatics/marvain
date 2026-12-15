@@ -41,6 +41,10 @@ MARVAIN_TAPDB_DOMAIN_REGISTRY = MARVAIN_TAPDB_TEMPLATE_ROOT / "domain_code_regis
 MARVAIN_TAPDB_PREFIX_REGISTRY = MARVAIN_TAPDB_TEMPLATE_ROOT / "prefix_ownership_registry.json"
 
 TEMPLATE_CODES: dict[str, str] = {
+    "research_grant": "marvain/research/grant/1.0/",
+    "research_revision": "marvain/research/revision/1.0/",
+    "research_claim": "marvain/research/claim/1.0/",
+    "research_brief": "marvain/research/brief/1.0/",
     "agent": "marvain/agent/companion/1.0/",
     "person": "marvain/person/human/1.0/",
     "animal": "marvain/actor/animal/1.0/",
@@ -689,6 +693,8 @@ class DaylilyTapdbSemanticStore:
         command_id: UUID,
         command_fingerprint: str,
         build: Callable[[SemanticReadView], tuple[GraphObjectWrite, tuple[GraphLinkWrite, ...]]],
+        related_objects: tuple[GraphObjectWrite, ...] = (),
+        source_destination: str = "marvain_dot_mcp",
     ) -> SemanticObject:
         """Authorize and commit one command graph, returning its durable primary result."""
         from daylily_tapdb.outbox.inbox import (
@@ -710,7 +716,7 @@ class DaylilyTapdbSemanticStore:
                 issuer_app_code=self.owner_repo_name,
                 source_domain_code=self.domain_code,
                 source_issuer_app_code=self.owner_repo_name,
-                source_destination="marvain_dot_mcp",
+                source_destination=source_destination,
             )
             receipt_id = str(receipt.receipt_machine_uuid)
             name = f"{INBOX_RECEIPT_REFERENCE_SYSTEM}:{receipt_id}"
@@ -736,7 +742,7 @@ class DaylilyTapdbSemanticStore:
             )
             reference_link = GraphLinkWrite(GraphObjectRef(key=primary.key), GraphObjectRef(key=reference.key),
                                             "has_external_reference")
-            result = self.create_graph_in_session(session, objects=(primary, reference), links=(*links, reference_link))
+            result = self.create_graph_in_session(session, objects=(primary, *related_objects, reference), links=(*links, reference_link))
             mark_inbox_processed(session, command_id)
             return result[primary.key]
 

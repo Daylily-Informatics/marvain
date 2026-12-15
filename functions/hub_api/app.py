@@ -49,11 +49,6 @@ from agent_hub.memberships import (
     revoke_membership,
     update_membership,
 )
-from agent_hub.memory_classifier import (
-    MemoryClassifierUnavailable,
-    classify_memory_event,
-    memory_classifier_from_environment,
-)
 from agent_hub.memory_taxonomy import (
     memory_kind_options,
     memory_provenance_options,
@@ -3822,13 +3817,11 @@ def api_recognition_capture_status(event_id: str, user: AuthenticatedUser = Depe
 
 
 def _require_identity_check(*, request, user, agent_id, purpose, target_id, check_id):
-    from recognition_browser import consume_check
-    if not check_id:
-        spaces = list_spaces_for_user(_get_db(), user_id=user.user_id)
-        raise HTTPException(428, {"code":"identity_check_required","agent_id":agent_id,
-            "purpose":purpose,"target_id":target_id,
-            "spaces":[{"space_id":s.space_id,"name":s.name} for s in spaces if s.agent_id==agent_id]})
-    return consume_check(_get_db(), request=request, user=user, check_id=check_id,purpose=purpose,target_id=target_id)
+    from recognition_browser import require_identity_check
+    return require_identity_check(
+        _get_db(), request=request, user=user, agent_id=agent_id, purpose=purpose,
+        target_id=target_id, check_id=check_id,
+    )
 
 
 @app.post("/api/sessions/{session_id}/memory-export", name="api_private_memory_export")
@@ -4792,6 +4785,9 @@ def _live_session_for_user(db: Any, *, user: AuthenticatedUser, session_id: str)
           AND mb.user_id = :user_id::uuid
           AND mb.role IN ('member', 'admin', 'owner')
           AND mb.revoked_at IS NULL
+          AND se.metadata->>'actor_type' = 'user'
+          AND se.metadata->>'actor_id' = mb.user_id::text
+          AND NOT sp.privacy_mode AND NOT a.disabled
         LIMIT 1
         """,
         {"session_id": session_id, "user_id": str(user.user_id)},
@@ -5913,6 +5909,26 @@ def api_observability_failure_scenarios(request: Request) -> JSONResponse:
     return JSONResponse({"failure_scenarios": failure_catalog()})
 
 
+def _private_workspace(request: Request, *, page: str, template: str) -> Response:
+    user = _gui_get_user(request)
+    if not user:
+        return _gui_redirect_to_login(request=request, next_path="/" + page)
+    return templates.TemplateResponse(request, template, {
+        "user": {"email": user.email, "user_id": str(user.user_id)},
+        "stage": _cfg.stage, "active_page": page, **_get_ws_context(request),
+    }, headers={"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"})
+
+
+@app.get("/research", name="gui_research")
+def gui_research(request: Request) -> Response:
+    return _private_workspace(request, page="research", template="research.html")
+
+
+@app.get("/briefs", name="gui_briefs")
+def gui_briefs(request: Request) -> Response:
+    return _private_workspace(request, page="briefs", template="private_briefs.html")
+
+
 @app.get("/saved-moments", name="gui_saved_moments")
 def gui_saved_moments(request: Request) -> Response:
     user = _gui_get_user(request)
@@ -6100,6 +6116,31 @@ def gui_live_session(request: Request, space_id: str | None = None) -> Response:
     )
 
 
+def _authorize_browser_capture(
+    db: Any, *, user: AuthenticatedUser, session: dict[str, Any], visual: bool,
+) -> None:
+    """Apply the current owner's space grant before accepting browser data."""
+    from datetime import datetime, timezone
+
+    from agent_hub.colleague import session_capture_permitted
+    from agent_hub.memory_service import MemoryLayer, MemoryPurpose
+    from browser_activation import browser_route
+
+    if session["status"] in {"closed", "ended", "failed", "reconciled"}:
+        raise HTTPException(409, "Live session has ended")
+    route, binding = browser_route(user=user, agent_id=session["agent_id"], space_id=session["space_id"])
+    layer = MemoryLayer.RAW_ARTIFACT if visual else MemoryLayer.ATTRIBUTED_EVENT
+    if (visual and not binding["record_media"]) or not route.policy.raw_capture_allowed or not route.policy.permits(
+        authenticated_principal_id=route.policy.owner_principal_id,
+        purpose=MemoryPurpose.DETAIL, layer=layer, at=datetime.now(timezone.utc),
+    ):
+        raise HTTPException(403, "Session capture is not permitted")
+    if not session_capture_permitted(
+        db, agent_id=session["agent_id"], space_id=session["space_id"], session_id=session["session_id"],
+    ):
+        raise HTTPException(403, "Active recording consent is required for this space")
+
+
 @app.post("/api/live-session/{session_id}/chat", name="api_live_session_chat")
 def api_live_session_chat(request: Request, session_id: str, body: LiveSessionChatIn) -> dict[str, Any]:
     user = _gui_get_user(request)
@@ -6113,10 +6154,13 @@ def api_live_session_chat(request: Request, session_id: str, body: LiveSessionCh
 
     db = _get_db()
     session = _live_session_for_user(db, user=user, session_id=session_id)
+    _authorize_browser_capture(db, user=user, session=session, visual=False)
     event_id = str(uuid.uuid4())
     payload = {
         "text": text,
-        "author": {"type": "user", "user_id": str(user.user_id), "email": user.email},
+        "author": {"type": "user", "user_id": str(user.user_id)},
+        "role": "user",
+        "input_modality": "text",
         "source": "gui_live_session",
         "livekit_room": session.get("livekit_room"),
     }
@@ -6141,32 +6185,9 @@ def api_live_session_chat(request: Request, session_id: str, body: LiveSessionCh
             "session_id": session["session_id"],
         },
     )
-    memory_candidate_id = _create_live_session_memory_candidate(
-        db,
-        event_id=event_id,
-        session=session,
-        user=user,
-        content=text,
-    )
-    try:
-        broadcast_event(
-            event_type="events.new",
-            agent_id=session["agent_id"],
-            space_id=session["space_id"],
-            payload={
-                "event": {
-                    "event_id": event_id,
-                    "agent_id": session["agent_id"],
-                    "space_id": session["space_id"],
-                    "session_id": session["session_id"],
-                    "type": "chat.message",
-                    "payload": payload,
-                    "memory_candidate_id": memory_candidate_id,
-                }
-            },
-        )
-    except Exception as exc:
-        logger.warning("Failed to broadcast live-session chat event %s: %s", event_id, exc)
+    # Transport receipt only. The live worker owns classification, evidence
+    # lineage and memory submission once it receives the participant's turn.
+    # A private chat payload must not be broadcast to all space subscribers.
     return {
         "event": {
             "event_id": event_id,
@@ -6175,7 +6196,6 @@ def api_live_session_chat(request: Request, session_id: str, body: LiveSessionCh
             "space_id": session["space_id"],
             "type": "chat.message",
             "payload": payload,
-            "memory_candidate_id": memory_candidate_id,
         }
     }
 
@@ -6425,68 +6445,6 @@ def _normalize_candidate_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _create_live_session_memory_candidate(
-    db: Any,
-    *,
-    event_id: str,
-    session: dict[str, Any],
-    user: AuthenticatedUser,
-    content: str,
-) -> str:
-    candidate_ids: list[str] = []
-    try:
-        classifications = classify_memory_event(
-            text=content,
-            modality="text",
-            source_evidence_id=event_id,
-            actor_type="user",
-            source="live_session_chat",
-            provider=memory_classifier_from_environment(api_key=get_secret_json(_cfg.openai_secret_arn)["api_key"]),
-        )
-    except MemoryClassifierUnavailable as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if not classifications:
-        raise HTTPException(status_code=503, detail="classification_unavailable: no memory classifications returned")
-    for classification in classifications:
-        candidate_id = str(uuid.uuid4())
-        db.execute(
-            """
-            INSERT INTO memory_candidates(memory_candidate_id, agent_id, source_event_id, space_id, session_id,
-                                          tier, content, participants, confidence, lifecycle_state,
-                                          provenance_class, classification, model)
-            VALUES (
-                :candidate_id::uuid,
-                :agent_id::uuid,
-                :event_id::uuid,
-                :space_id::uuid,
-                :session_id::uuid,
-                :tier,
-                :content,
-                :participants::jsonb,
-                :confidence,
-                'candidate',
-                :provenance_class,
-                :classification::jsonb,
-                :model
-            )
-            """,
-            {
-                "candidate_id": candidate_id,
-                "agent_id": session["agent_id"],
-                "event_id": event_id,
-                "space_id": session["space_id"],
-                "session_id": session["session_id"],
-                "tier": classification.kind,
-                "content": content,
-                "participants": json.dumps([f"user:{user.user_id}"]),
-                "confidence": classification.confidence,
-                "provenance_class": classification.provenance_class,
-                "classification": json.dumps(classification.as_metadata()),
-                "model": classification.model_provider_id,
-            },
-        )
-        candidate_ids.append(candidate_id)
-    return candidate_ids[0]
 
 
 @app.get("/api/memory-candidates", name="api_list_memory_candidates")
@@ -7249,7 +7207,9 @@ def api_presign_upload(request: Request, body: ArtifactPresign) -> dict:
     import uuid as uuid_mod
 
     purpose = str(body.purpose or "general").strip().lower()
-    if purpose not in {"general", "recognition", "visual"}:
+    if purpose == "visual":
+        raise HTTPException(400, "Use a session-bound visual upload through /api/artifacts/upload")
+    if purpose not in {"general", "recognition"}:
         purpose = "general"
     prefix = purpose if purpose in {"recognition", "visual"} else "artifacts"
     key = f"{prefix}/agent_id={body.agent_id}/{uuid_mod.uuid4()}_{body.filename}"
@@ -7373,7 +7333,20 @@ async def api_upload_artifact(request: Request) -> dict:
     prefix = purpose if purpose in {"recognition", "visual"} else "artifacts"
     filename = getattr(upload_file, "filename", "unknown")
     content_type = getattr(upload_file, "content_type", "application/octet-stream") or "application/octet-stream"
-    key = f"{prefix}/agent_id={agent_id}/{uuid_mod.uuid4()}_{filename}"
+    if purpose == "visual":
+        try:
+            sid = str(uuid_mod.UUID(str(form.get("session_id") or "")))
+        except ValueError as exc:
+            raise HTTPException(400, "A valid live session is required for a visual frame") from exc
+        session = _live_session_for_user(db, user=user, session_id=sid)
+        if session["agent_id"] != str(agent_id):
+            raise HTTPException(403, "Camera session belongs to another agent")
+        _authorize_browser_capture(db, user=user, session=session, visual=True)
+        if content_type != "image/jpeg":
+            raise HTTPException(400, "Camera frame must be JPEG")
+        key = f"visual/agent_id={agent_id}/session_id={sid}/{uuid_mod.uuid4()}.jpg"
+    else:
+        key = f"{prefix}/agent_id={agent_id}/{uuid_mod.uuid4()}_{filename}"
 
     file_content = await upload_file.read()
     s3 = _get_s3()

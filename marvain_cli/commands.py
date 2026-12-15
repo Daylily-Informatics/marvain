@@ -491,6 +491,23 @@ def deployment_adopt_writer_results(
     return Plan(execute, {"stack": ctx.env.stack_name, "cluster": cluster, "apply": apply})
 
 
+def deployment_migrate_research() -> CommandPlan:
+    """Add research and inbox projections to an existing pre-research Marvain database once."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from marvain_cli.deployment import migrate_research
+
+    ctx = _load()
+
+    def execute() -> None:
+        try:
+            _json(migrate_research(ctx=ctx))
+        except (BotoCoreError, ClientError, ConfigError, OSError) as exc:
+            raise ClickException(str(exc)) from exc
+
+    return Plan(execute, {"stack": ctx.env.stack_name, "operation": "add_research_and_brief_tables"})
+
+
 def deployment_grant_operational_access() -> CommandPlan:
     """Grant Marvain operational tables to its bootstrapped login."""
     from botocore.exceptions import BotoCoreError, ClientError
@@ -1701,7 +1718,10 @@ def recognition_logs_cmd(
 
 
 def register(registry: CommandRegistry, spec: CliSpec) -> None:
+    from marvain_cli.research import register_research
+
     _ = spec
+    register_research(registry)
     register_group_commands(
         registry,
         "deployment",
@@ -1742,6 +1762,8 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("resource-ids", deployment_resource_ids, required_policy(supports_json=True)),
             ("inventory-failures", deployment_inventory_failures, required_policy(supports_json=True)),
             ("adopt-writer-results", deployment_adopt_writer_results,
+             required_policy(mutates_state=True, supports_json=True), apply_plan),
+            ("migrate-research", deployment_migrate_research,
              required_policy(mutates_state=True, supports_json=True), apply_plan),
             ("grant-operational-access", deployment_grant_operational_access,
              required_policy(mutates_state=True, supports_json=True), apply_plan),

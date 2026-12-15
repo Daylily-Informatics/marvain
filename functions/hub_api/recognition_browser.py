@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from agent_hub.memberships import check_agent_permission
+from agent_hub.memberships import check_agent_permission, list_spaces_for_user
 from agent_hub.semantic_outbox import enqueue_semantic_graph, GraphSourceRef
 from agent_hub.semantic_tapdb import TEMPLATE_CODES, source_template_params, EXTERNAL_REFERENCE_TEMPLATE, GraphObjectWrite, GraphObjectRef, GraphLinkWrite
 from agent_hub.recognition_matching import identify_embedding
@@ -223,6 +223,17 @@ async def capture(
         sqs.send_message(QueueUrl=os.environ.get("RECOGNITION_QUEUE_URL"),MessageBody=json.dumps(event))
         receipt = {"status":"queued"}
     return {**receipt,"event_id":event_id,"person_id":person or None,"modality":modality}
+
+
+def require_identity_check(db, *, request, user, agent_id, purpose, target_id, check_id):
+    """Challenge and consume a one-use check scoped to this human, purpose and target."""
+    if not check_id:
+        spaces = list_spaces_for_user(db, user_id=user.user_id)
+        raise HTTPException(428, {
+            "code": "identity_check_required", "agent_id": agent_id, "purpose": purpose, "target_id": target_id,
+            "spaces": [{"space_id": s.space_id, "name": s.name} for s in spaces if s.agent_id == agent_id],
+        })
+    return consume_check(db, request=request, user=user, check_id=check_id, purpose=purpose, target_id=target_id)
 
 
 def consume_check(db, *, request, user, check_id, purpose, target_id):

@@ -75,6 +75,33 @@ def _load_module():
     return module
 
 
+def test_revoked_policy_cannot_dispatch_a_previously_approved_action():
+    runner = _load_module()
+    action = {
+        "action_id": "queued-action", "agent_id": "test-agent", "status": "approved",
+        "approval_source": "policy", "approval_policy_id": "withdrawn", "required_scopes": ["devices:write"],
+    }
+    for kind in ("device_command", "send_message"):
+        action["kind"] = kind
+        with (
+            patch.object(runner, "_db", MagicMock()),
+            patch.object(runner, "_cfg", SimpleNamespace(audit_bucket=None)),
+            patch.object(runner, "is_agent_disabled", return_value=False),
+            patch.object(runner, "_load_action", return_value=action),
+            patch.object(runner, "_reserve_action", return_value=action),
+            patch.object(runner, "evaluate_auto_approve",
+                         return_value=SimpleNamespace(matched=False, reason="no_policy_match")) as auth,
+            patch.object(runner, "mark_action_completed") as complete,
+            patch.object(runner, "_dispatch_device_message") as dispatch,
+            patch.object(runner, "execute_tool") as execute,
+        ):
+            runner.handler({"Records": [{"body": json.dumps({"action_id": "queued-action"})}]}, None)
+            assert auth.call_args.kwargs["required_policy_id"] == "withdrawn"
+            assert complete.call_args.kwargs["ok"] is False
+            execute.assert_not_called()
+            dispatch.assert_not_called()
+
+
 def test_device_command_moves_to_awaiting_device_result():
     runner = _load_module()
     mock_db = MagicMock()

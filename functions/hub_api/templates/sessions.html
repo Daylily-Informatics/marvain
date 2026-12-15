@@ -32,7 +32,7 @@
       </thead>
       <tbody>
         {% for session in sessions %}
-        <tr>
+        <tr id="session={{ session.session_id }}">
           <td>{{ session.started_at or "—" }}</td>
           <td>{{ session.agent_name }}</td>
           <td>{{ session.space_name or "—" }}</td>

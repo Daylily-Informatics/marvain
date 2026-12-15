@@ -95,6 +95,12 @@
           <a href="{{ url_for('gui_memories') }}" class="{% if active_page == 'memories' %}active{% endif %}">
             <i class="fas fa-brain"></i> Memories
           </a>
+          <a href="{{ url_for('gui_research') }}" class="{% if active_page == 'research' %}active{% endif %}">
+            <i class="fas fa-book-open"></i> Research
+          </a>
+          <a href="{{ url_for('gui_briefs') }}" class="{% if active_page == 'briefs' %}active{% endif %}">
+            <i class="fas fa-inbox"></i> Private briefs
+          </a>
           <a href="{{ url_for('gui_recognition') }}" class="{% if active_page == 'recognition' %}active{% endif %}">
             <i class="fas fa-fingerprint"></i> Recognition
           </a>

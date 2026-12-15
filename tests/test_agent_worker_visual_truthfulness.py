@@ -46,6 +46,7 @@ def test_visual_guard_is_always_added_to_agent_instructions() -> None:
             camera_observer=mock.AsyncMock(return_value={"ok": False, "error": "camera_is_off"}),
             face_recognizer=mock.AsyncMock(return_value={"ok": False, "error": "camera_is_off"}),
             dog_recognizer=mock.AsyncMock(return_value={"ok": False, "error": "camera_is_off"}),
+            moment_handler=mock.AsyncMock(),
         )
 
     assert "Vision / Sensor Truthfulness" in captured["text"]
@@ -91,7 +92,33 @@ def test_visual_artifact_description_requires_openai_key() -> None:
     worker = _load_agent_worker_module()
 
     with mock.patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False):
-        assert worker._describe_visual_artifact("s3://bucket/current-frame.jpg") is None
+        assert worker._describe_visual_artifact(
+            "s3://bucket/current-frame.jpg", agent_id="agent", session_id="session", question=None
+        ) is None
+
+
+def test_visual_analysis_sends_only_the_requested_question_for_the_bound_session() -> None:
+    worker = _load_agent_worker_module()
+    storage = mock.Mock()
+    storage.get_object.return_value = {"Body": mock.Mock(read=lambda _: b"mock image"), "ContentType": "image/jpeg"}
+    result = mock.Mock(ok=True)
+    result.json.return_value = {"output": [{"content": [{"type": "output_text", "text": "Two fingers."}]}]}
+    question = "How many fingers are extended?"
+    with (
+        mock.patch.dict(os.environ, {"OPENAI_API_KEY": "offline", "OPENAI_VISION_MODEL": "test",
+                                     "ARTIFACT_BUCKET": "bucket"}),
+        mock.patch("boto3.client", return_value=storage),
+        mock.patch.object(worker.requests, "post", return_value=result) as post,
+    ):
+        uri = "s3://bucket/visual/agent_id=agent/session_id=active/frame.jpg"
+        assert worker._describe_visual_artifact(
+            uri, agent_id="agent", session_id="other", question=question
+        ) is None
+        storage.get_object.assert_not_called()
+        assert worker._describe_visual_artifact(
+            uri, agent_id="agent", session_id="active", question=question
+        ) == "Two fingers."
+        assert question in post.call_args.kwargs["json"]["input"][1]["content"][0]["text"]
 
 
 def test_openai_response_text_extractor_handles_output_content() -> None:
@@ -122,6 +149,7 @@ def test_context_block_includes_current_session_visual_observation_text() -> Non
             {
                 "type": "visual.observation",
                 "session_id": "session-1",
+                "event_id": "camera-frame",
                 "payload": {
                     "description": "A user is standing by the kitchen counter.",
                     "artifact_key": "recognition/frame.jpg",

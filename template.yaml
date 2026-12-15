@@ -3,6 +3,13 @@ Transform: AWS::Serverless-2016-10-31
 Description: Agent Hub (Forge) - authoritative personal agent hub with satellites (SAM)
 
 Parameters:
+  MarvainBriefPushEndpointArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:sns:[a-z0-9-]+:[0-9]{12}:endpoint/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[a-fA-F0-9-]+$'
+  MarvainBriefPushSecretArn:
+    Type: String
+    Default: ""
   StageName:
     Type: String
     Default: dev
@@ -136,6 +143,12 @@ Parameters:
     Description: Explicit browser origins allowed to upload verified artifacts directly to S3.
 
 Rules:
+  PushEndpointConfiguration:
+    Assertions:
+      - Assert: !Or
+          - !And [!Equals [!Ref MarvainBriefPushEndpointArn, ""], !Equals [!Ref MarvainBriefPushSecretArn, ""]]
+          - !And [!Not [!Equals [!Ref MarvainBriefPushEndpointArn, ""]], !Not [!Equals [!Ref MarvainBriefPushSecretArn, ""]]]
+        AssertDescription: Provide both recipient binding and mobile endpoint or leave both empty.
   DotEventsConfiguration:
     Assertions:
       - Assert: !Or [!Equals [!Ref DotEventsMode, "disabled"], !Not [!Equals [!Ref DotEventsSecretArn, ""]]]
@@ -144,6 +157,7 @@ Rules:
         AssertDescription: DotEventsSecretArn must be empty when dot events are disabled.
 
 Conditions:
+  HasBriefPush: !Not [!Equals [!Ref MarvainBriefPushEndpointArn, ""]]
   IsDeploymentV1: !Equals [!Ref ApiDeploymentVersion, "1"]
   IsDeploymentV2: !Equals [!Ref ApiDeploymentVersion, "2"]
   HasCognitoDomainPrefix: !Not [!Equals [!Ref CognitoDomainPrefix, ""]]
@@ -422,6 +436,23 @@ Resources:
   # -----------------------------
   # S3 buckets
   # -----------------------------
+  ResearchBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
   ArtifactBucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain
@@ -732,6 +763,9 @@ Resources:
           AUDIT_BUCKET: !Ref AuditBucket
           ARTIFACT_BUCKET: !Ref ArtifactBucket
           MARVAIN_V4_BINDINGS_SECRET_ARN: !Ref MarvainV4BindingsSecretArn
+          MARVAIN_RESEARCH_BUCKET: !Ref ResearchBucket
+          MARVAIN_BRIEF_PUSH_ENDPOINT_ARN: !Ref MarvainBriefPushEndpointArn
+          MARVAIN_BRIEF_PUSH_SECRET_ARN: !Ref MarvainBriefPushSecretArn
           TAPDB_DB_HOST: !GetAtt AuroraCluster.Endpoint.Address
           TAPDB_DB_PORT: !GetAtt AuroraCluster.Endpoint.Port
           TAPDB_DB_SECRET_ARN: !Ref TapdbRuntimeSecretArn
@@ -851,6 +885,17 @@ Resources:
               Resource:
                 - !Sub ${AuditBucket.Arn}/*
                 - !Sub ${ArtifactBucket.Arn}/*
+            - Effect: Allow
+              Action:
+                - s3:GetObjectVersion
+                - s3:PutObject
+              Resource: !Sub ${ResearchBucket.Arn}/research/*
+            - !If
+              - HasBriefPush
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref MarvainBriefPushEndpointArn
+              - !Ref AWS::NoValue
             - Effect: Allow
               Action:
                 - execute-api:ManageConnections
@@ -2134,6 +2179,8 @@ Outputs:
   DbName:
     Description: Database name
     Value: !Ref DbName
+  ResearchBucketName:
+    Value: !Ref ResearchBucket
   ArtifactBucketName:
     Description: Bucket for artifacts
     Value: !Ref ArtifactBucket

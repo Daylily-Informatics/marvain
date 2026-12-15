@@ -18,6 +18,13 @@ Realtime media plane:
 
 - Designed to pair with **LiveKit** (Cloud first or self-host later). The Hub provides the sideband control channel and persistent state.
 
+## Research, recall and private briefs
+
+Start with [Research and private briefs](docs/research.md) for source permissions,
+version history, private comparisons, follow-up and recovery. See
+[Conversation and recall](docs/colleague.md) for live evidence and attribution.
+Source access, inbox delivery and permission to act are separate decisions.
+
 ## Marvain 4.2 deployment
 
 The CLI uses `cli-core-yo==3.0.3`. The Hub uses FastAPI, Jinja2 and

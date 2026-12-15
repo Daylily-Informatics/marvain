@@ -108,6 +108,7 @@ from agent_hub.recognition_service import (
 )
 from agent_hub.secrets import get_secret_json
 from agent_hub.semantic_outbox import GraphSourceRef, enqueue_semantic_graph, enqueue_semantic_record
+from agent_hub.colleague import rank_scene_records, session_capture_permitted
 from agent_hub.memory_service import MemoryLayer, MemoryPurpose
 from agent_hub.semantic_lifecycle import MarvainSemanticLifecycle
 from agent_hub.semantic_tapdb import DaylilyTapdbSemanticStore, GraphLinkWrite, GraphObjectRef, GraphObjectWrite
@@ -370,7 +371,9 @@ def _require_agent_space(agent_id: str, space_id: str) -> None:
         raise HTTPException(status_code=404, detail="Space not found")
 
 
-VALID_INTEGRATION_PROVIDERS = {"slack", "gmail", "github", "linear", "twilio"}
+from agent_hub.research_sources import PROVIDERS as RESEARCH_PROVIDERS
+
+VALID_INTEGRATION_PROVIDERS = RESEARCH_PROVIDERS | {"twilio"}
 
 
 def _validate_integration_provider(provider: str) -> str:
@@ -2730,21 +2733,41 @@ def ingest_event(body: IngestEventIn, device: AuthenticatedDevice = Depends(get_
             raise HTTPException(status_code=403, detail="Session belongs to a different device")
     resolved_person_id = str(body.person_id or "").strip()
 
-    # Preserve explicit null attribution when no persisted participant mapping exists.
-    if not resolved_person_id and body.type == "transcript_chunk":
+    if body.type in {"transcript_chunk", "visual.observation"} and (device.capabilities or {}).get("kind") == "worker":
+        if not body.session_id or not session_capture_permitted(
+            _get_db(), agent_id=space_agent_id, space_id=body.space_id, session_id=body.session_id,
+        ):
+            raise HTTPException(status_code=403, detail="Session recording unavailable or consent withdrawn")
+        if resolved_person_id:
+            raise HTTPException(status_code=400, detail="Live worker cannot assert a person identity")
+
+    if body.type == "visual.observation":
+        if (device.capabilities or {}).get("kind") != "worker":
+            raise HTTPException(status_code=403, detail="Visual analysis requires the authenticated worker")
+        if not body.session_id or resolved_person_id or not str(body.payload.get("description") or "").strip():
+            raise HTTPException(status_code=400, detail="Visual analysis requires an unattributed session description")
+    # A diarization label on a shared microphone is never proof of account ownership.
+    if (
+        not resolved_person_id and body.type == "transcript_chunk"
+        and body.payload.get("role") == "user" and body.payload.get("input_modality") == "text"
+        and (device.capabilities or {}).get("kind") == "worker"
+    ):
         participant_identity = body.payload.get("participant_identity")
         if isinstance(participant_identity, str) and participant_identity.startswith("user:"):
             user_id = participant_identity.split(":", 1)[1].strip()
             if user_id:
                 rows = _get_db().query(
                     """
-                    SELECT person_id::TEXT as person_id
-                    FROM person_accounts
-                    WHERE agent_id = :agent_id::uuid
-                      AND user_id = :user_id::uuid
+                    SELECT pa.person_id::TEXT as person_id
+                    FROM person_accounts pa
+                    JOIN sessions s ON s.agent_id = pa.agent_id AND s.session_id = :session_id::uuid
+                    WHERE pa.agent_id = :agent_id::uuid AND pa.user_id = :user_id::uuid
+                      AND s.space_id = :space_id::uuid AND s.metadata->>'actor_type' = 'user'
+                      AND s.metadata->>'actor_id' = pa.user_id::text
                     LIMIT 1
                     """,
-                    {"agent_id": space_agent_id, "user_id": user_id},
+                    {"agent_id": space_agent_id, "user_id": user_id,
+                     "session_id": body.session_id, "space_id": body.space_id},
                 )
                 if rows and rows[0].get("person_id"):
                     resolved_person_id = str(rows[0]["person_id"])
@@ -2797,7 +2820,7 @@ def ingest_event(body: IngestEventIn, device: AuthenticatedDevice = Depends(get_
             transaction_id=tx,
         )
         text = body.payload.get("text")
-        if body.session_id and body.type in {"transcript_chunk", "voice.sample", "face.snapshot"}:
+        if body.session_id and body.type in {"transcript_chunk", "voice.sample", "face.snapshot", "visual.observation"}:
             occurrence = body.payload.get("captured_at") or body.payload.get("occurred_at")
             if not occurrence:
                 raise HTTPException(status_code=400, detail="Selected evidence requires an occurrence timestamp")
@@ -2811,6 +2834,13 @@ def ingest_event(body: IngestEventIn, device: AuthenticatedDevice = Depends(get_
                 with store.read_view() as view:
                     scene = view.get_object(scene_id)
                     policy = MarvainSemanticLifecycle._read_policy(view, scene)
+                    if body.type in {"transcript_chunk", "visual.observation"} and (
+                        not policy.raw_capture_allowed or not policy.permits(
+                            authenticated_principal_id=principal, purpose=MemoryPurpose.DETAIL,
+                            layer=MemoryLayer.ATTRIBUTED_EVENT, at=datetime.now(timezone.utc),
+                        )
+                    ):
+                        raise HTTPException(status_code=403, detail="Scene does not permit event capture")
                     owner = view.get_object(policy.owner_principal_id)
                     readers = tuple(view.get_object(key) for key in policy.reader_principal_ids)
                 policy_edges = MarvainSemanticLifecycle._policy_links(policy, owner, readers)
@@ -2863,7 +2893,7 @@ def ingest_event(body: IngestEventIn, device: AuthenticatedDevice = Depends(get_
         logger.error("Failed to persist event and semantic outbox record: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to persist event") from exc
     queued = False
-    if body.type == "transcript_chunk" and _cfg.transcript_queue_url:
+    if body.type == "transcript_chunk" and body.payload.get("role") == "user" and _cfg.transcript_queue_url:
         _get_sqs().send_message(
             QueueUrl=_cfg.transcript_queue_url,
             MessageBody=json.dumps(
@@ -2906,6 +2936,13 @@ def ingest_event(body: IngestEventIn, device: AuthenticatedDevice = Depends(get_
             entry={"event_id": event_id, "type": body.type, "space_id": body.space_id, "queued": queued},
         )
 
+    # Live transcript and camera payloads belong to the session audience. A
+    # space subscription alone does not grant access to that audience.
+    if body.session_id and body.type in {
+        "transcript_chunk", "visual.observation", "visual.artifact_reference", "face.snapshot", "voice.sample",
+    }:
+        return IngestEventOut(event_id=event_id, queued=queued)
+
     # Broadcast to subscribed WebSocket clients
     try:
         broadcast_event(
@@ -2916,6 +2953,7 @@ def ingest_event(body: IngestEventIn, device: AuthenticatedDevice = Depends(get_
                 "event": {
                     "event_id": event_id,
                     "type": body.type,
+                    "session_id": body.session_id,
                     "payload": body.payload,
                     "person_id": resolved_person_id or None,
                 }
@@ -3669,21 +3707,6 @@ def create_memory(body: MemoryCreateIn, device: AuthenticatedDevice = Depends(ge
         "interacting_agent_id": body.interacting_agent_id,
         **body.metadata,
     }
-    if not _cfg.openai_secret_arn:
-        raise HTTPException(status_code=503, detail="OPENAI_SECRET_ARN not configured")
-    try:
-        embed_model = _required_embedding_model()
-        vec = call_embeddings(
-            openai_secret_arn=_cfg.openai_secret_arn,
-            model=embed_model,
-            text=body.content,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("Memory embedding failed: %s", exc)
-        raise HTTPException(status_code=502, detail="Memory embedding failed; memory was not committed") from exc
-    embedding = "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
 
     db = _get_db()
     evidence_rows = db.query(
@@ -3703,7 +3726,18 @@ def create_memory(body: MemoryCreateIn, device: AuthenticatedDevice = Depends(ge
     evidence_row = evidence_rows[0]
     if not body.session_id or str(evidence_row.get("session_id") or "") != body.session_id:
         raise HTTPException(status_code=409, detail="Memory source evidence must belong to the session")
+    if str(evidence_row.get("device_id")) != str(device.device_id):
+        raise HTTPException(status_code=403, detail="Memory source belongs to another device")
+    if is_privacy_mode(db, body.space_id) or is_agent_disabled(db, target_agent_id):
+        raise HTTPException(status_code=403, detail="Agent or space does not permit memory capture")
+    if not session_capture_permitted(
+        db, agent_id=target_agent_id, space_id=body.space_id, session_id=body.session_id,
+    ):
+        raise HTTPException(status_code=403, detail="Session recording unavailable or consent withdrawn")
     source_payload = _parse_json_obj(evidence_row.get("payload_json") or "{}")
+    source_field = {"transcript_chunk": "text", "visual.observation": "description"}.get(evidence_row["type"])
+    if source_field and source_payload.get(source_field) != body.content:
+        raise HTTPException(status_code=409, detail="Captured content does not match the original evidence")
     observed_at = source_payload.get("captured_at") or source_payload.get("occurred_at")
     if not observed_at:
         raise HTTPException(status_code=409, detail="Memory source evidence has no occurrence timestamp")
@@ -3713,14 +3747,35 @@ def create_memory(body: MemoryCreateIn, device: AuthenticatedDevice = Depends(ge
             raise ValueError("source occurrence time must be timezone-aware")
         scene_euid, session_euid = _scene_for_session(session_id=body.session_id, agent_id=target_agent_id)
         store = DaylilyTapdbSemanticStore.from_environment()
+        principal = resolve_caller(store=store, device_id=device.device_id, agent_id=target_agent_id)
         with store.read_view() as view:
             scene = view.get_object(scene_euid)
             policy = MarvainSemanticLifecycle._read_policy(view, scene)
+            if not all(policy.permits(
+                authenticated_principal_id=principal, purpose=MemoryPurpose.RECALL,
+                layer=layer, at=datetime.now(timezone.utc),
+            ) for layer in (MemoryLayer.ATTRIBUTED_EVENT, MemoryLayer.EPISODE, MemoryLayer.KNOWLEDGE)):
+                raise HTTPException(status_code=403, detail="Scene does not permit retaining this memory")
             owner = view.get_object(policy.owner_principal_id)
             readers = tuple(view.get_object(key) for key in policy.reader_principal_ids)
         policy_edges = MarvainSemanticLifecycle._policy_links(policy, owner, readers)
     except (ValueError, KeyError, OSError) as exc:
         raise HTTPException(status_code=409, detail=f"Memory source binding is invalid: {exc}") from exc
+    if not _cfg.openai_secret_arn:
+        raise HTTPException(status_code=503, detail="OPENAI_SECRET_ARN not configured")
+    try:
+        embed_model = _required_embedding_model()
+        vec = call_embeddings(
+            openai_secret_arn=_cfg.openai_secret_arn,
+            model=embed_model,
+            text=body.content,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Memory embedding failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Memory embedding failed; memory was not committed") from exc
+    embedding = "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
     at = datetime.now(timezone.utc).isoformat()
     shared_policy = policy.as_properties()
     source_template = TEMPLATE_CODES["event_transcript"] if evidence_row["type"] == "transcript_chunk" else TEMPLATE_CODES["event_sensor"]
@@ -3921,8 +3976,6 @@ class RecallOut(BaseModel):
     memories: list[RecallMemoryOut]
 
 
-def _recall_terms(value: str) -> set[str]:
-    return {term.lower() for term in re.findall(r"[A-Za-z0-9_]+", value or "")}
 
 
 def _required_embedding_model() -> str:
@@ -4011,10 +4064,15 @@ def _authorize_daylily_intake(request: Request, *, initiating_evidence_euid: str
         raise HTTPException(status_code=403, detail=f"Daylily intake is not authorized: {exc}") from exc
 
 
+from research_routes import build_research_router
 from daylily_routes import build_daylily_router
 from identity_routes import build_identity_router
 from browser_activation import build_browser_activation_router
 
+api_app.include_router(build_research_router(
+    get_db=_get_db, get_s3=_get_s3, get_user=get_user, require_agent_role=_require_agent_role,
+    is_agent_disabled=is_agent_disabled, config=_cfg, scene_for_session=_scene_for_session,
+))
 api_app.include_router(build_daylily_router(get_db=_get_db, authorize=_authorize_daylily_intake))
 api_app.include_router(build_identity_router(get_db=_get_db, get_user=get_user,
                                              require_agent_role=_require_agent_role,
@@ -4148,32 +4206,12 @@ def recall_scene(scene_euid: str, body: SceneRecallIn,
             )
     except (ValueError, KeyError, OSError) as exc:
         raise HTTPException(status_code=403, detail=f"Scene recall binding or policy is invalid: {exc}") from exc
-    terms = _recall_terms(body.query)
-    def ranking(item: Any) -> tuple[int, float, str]:
-        content = str(item.memory.properties.get("content") or "")
-        matches = len(terms & _recall_terms(content))
-        recorded = str(item.memory.properties.get("effective_at") or "")
-        try:
-            timestamp = datetime.fromisoformat(recorded.replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail="Canonical memory has an invalid effective time") from exc
-        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-            raise HTTPException(status_code=409, detail="Canonical memory effective time lacks timezone")
-        return (-matches, -timestamp.timestamp(), item.memory.semantic_id)
-    ranked = sorted((item for item in records if not terms or
-                     terms & _recall_terms(str(item.memory.properties.get("content") or ""))), key=ranking)
+    try:
+        memories = rank_scene_records(records, query=body.query, top_k=body.top_k)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Canonical memory has an invalid effective time") from exc
     return {"scene_euid": scene_euid, "session_euid": session_euid, "scope": body.scope,
-            "ranking_method": "canonical_lexical_v1",
-            "memories": [{"semantic_id": item.memory.semantic_id,
-                          "content": item.memory.properties.get("content"),
-                          "tier": item.memory.properties.get("tier"),
-                          "role": item.episode.properties.get("detail", {}).get("role", "unknown"),
-                          "provenance_class": item.memory.properties.get("provenance_class"),
-                          "episode_euid": item.episode.semantic_id,
-                          "evidence_euids": [e.semantic_id for e in item.evidence],
-                          "effective_at": item.memory.properties.get("effective_at"),
-                          "superseded_by": list(item.superseded_by),
-                          "is_superseded": item.is_superseded} for item in ranked[:body.top_k]]}
+            "ranking_method": "canonical_evidence_v2", "memories": memories}
 
 
 @api_app.post("/v1/recall", response_model=RecallOut)

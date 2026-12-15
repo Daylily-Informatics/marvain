@@ -49,9 +49,9 @@ def _http_json_raw(
             error_body = e.read().decode("utf-8")
         except Exception:
             pass
-        error_msg = f"HTTP {e.code}: {error_body}"
+        error_msg = f"HTTP {e.code}"  # Provider errors can quote private inputs.
 
-        if e.code == 429 or is_rate_limit_error(Exception(error_msg)):
+        if e.code == 429 or is_rate_limit_error(Exception(error_body)):
             logger.warning("Rate limit hit: %s", error_msg[:500])
             raise RetryableError(error_msg) from e
         if e.code in (502, 503, 504) or is_transient_error(Exception(error_msg)):

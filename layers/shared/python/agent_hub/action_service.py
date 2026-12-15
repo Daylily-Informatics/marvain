@@ -570,6 +570,8 @@ def reserve_action_for_execution(db: RdsData, action_id: str) -> dict[str, Any] 
         RETURNING action_id::TEXT as action_id,
                   agent_id::TEXT as agent_id,
                   space_id::TEXT as space_id,
+                  approval_source,
+                  approval_policy_id::TEXT as approval_policy_id,
                   kind,
                   payload::TEXT as payload_json,
                   required_scopes::TEXT as required_scopes_json,

@@ -7,6 +7,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = REPO_ROOT / "sql/schema.sql"
 
 EXPECTED_TABLES = {
+    "research_positions", "research_index", "research_passages", "research_results", "research_topics",
+    "brief_inbox", "brief_preferences", "brief_receipts",
     "action_auto_approve_policies",
     "action_policy_decisions",
     "actions",
@@ -99,8 +101,8 @@ def test_schema_directory_contains_one_canonical_file() -> None:
 def test_schema_inventory_is_complete_and_explicit() -> None:
     sql = SCHEMA_PATH.read_text(encoding="utf-8")
 
-    assert len(re.findall(r"^CREATE TABLE public\.", sql, flags=re.MULTILINE)) == 52
-    assert len(re.findall(r"^CREATE (?:UNIQUE )?INDEX ", sql, flags=re.MULTILINE)) == 72
+    assert len(re.findall(r"^CREATE TABLE public\.", sql, flags=re.MULTILINE)) == 60
+    assert len(re.findall(r"^CREATE (?:UNIQUE )?INDEX ", sql, flags=re.MULTILINE)) == 77
     assert len(re.findall(r"\bCONSTRAINT [a-z0-9_]+", sql)) == 323
     assert re.findall(r"^CREATE EXTENSION ([a-z0-9_]+) WITH SCHEMA public;", sql, flags=re.MULTILINE) == [
         "pgcrypto",

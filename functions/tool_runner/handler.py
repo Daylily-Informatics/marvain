@@ -15,6 +15,7 @@ from agent_hub.action_service import (
     record_device_dispatch_receipt,
     reserve_action_for_execution,
 )
+from agent_hub.auto_approve_policy import evaluate_auto_approve
 from agent_hub.broadcast import broadcast_event, broadcast_target
 from agent_hub.config import load_config
 from agent_hub.device_routing import (
@@ -185,8 +186,7 @@ def handler(event: dict, context: Any) -> dict[str, Any]:
         try:
             msg = json.loads(body)
         except Exception:
-            safe_body = str(body).replace("\r", "").replace("\n", "")
-            logger.warning("Bad message body: %s", safe_body)
+            logger.warning("Malformed action queue message")
             continue
 
         action_id = msg.get("action_id")
@@ -217,6 +217,27 @@ def handler(event: dict, context: Any) -> dict[str, Any]:
         payload = dict(action.get("payload") or {})
         space_id = action.get("space_id")
         required_scopes = action.get("required_scopes") or []
+        if action.get("approval_source") == "policy":
+            # A later overlapping grant cannot resurrect a revoked approval.
+            policy_id = str(action.get("approval_policy_id") or "").strip()
+            decision = evaluate_auto_approve(
+                _db,
+                agent_id=agent_id,
+                action_kind=str(kind),
+                action_required_scopes=required_scopes,
+                required_policy_id=policy_id,
+            )
+            if not policy_id or not decision.matched:
+                mark_action_completed(
+                    _db,
+                    action_id=action_id,
+                    ok=False,
+                    result=None,
+                    error=f"approval_no_longer_valid:{decision.reason}",
+                    audit_bucket=_cfg.audit_bucket,
+                )
+                processed += 1
+                continue
         async_device_dispatch = kind in ("device_command", "shell_command")
         dispatch_correlation_id = str(uuid.uuid4()) if async_device_dispatch else None
         dispatch_timeout_seconds = int(payload.get("timeout_seconds") or _DEVICE_RESULT_TIMEOUT_SECONDS)

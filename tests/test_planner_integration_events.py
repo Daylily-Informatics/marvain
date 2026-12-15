@@ -13,6 +13,7 @@ AGENT_ID = "11111111-1111-1111-1111-111111111111"
 SPACE_ID = "22222222-2222-2222-2222-222222222222"
 EVENT_ID = "44444444-4444-4444-4444-444444444444"
 INTEGRATION_MESSAGE_ID = "33333333-3333-3333-3333-333333333333"
+ACCOUNT_ID = "55555555-5555-5555-5555-555555555555"
 
 
 def _load_planner_handler_module():
@@ -66,12 +67,11 @@ class TestPlannerIntegrationEvents(unittest.TestCase):
         cls._orig_processed = cls.mod._PROCESSED_EVENTS
         cls._orig_is_already_processed = cls.mod._is_already_processed
         cls._orig_load_event = cls.mod._load_event
-        cls._orig_vector_recall = cls.mod._vector_recall
+        cls._orig_get_integration_account = cls.mod.get_integration_account
         cls._orig_get_integration_message = cls.mod.get_integration_message
         cls._orig_call_responses = cls.mod.call_responses
         cls._orig_extract_output_text = cls.mod.extract_output_text
         cls._orig_create_action = cls.mod.create_action
-        cls._orig_insert_memory = cls.mod._insert_memory
         cls._orig_mark_processed = cls.mod._mark_processed
         cls._orig_broadcast_event = cls.mod.broadcast_event
         cls._orig_append_audit_entry = cls.mod.append_audit_entry
@@ -96,15 +96,17 @@ class TestPlannerIntegrationEvents(unittest.TestCase):
                 "space_id": SPACE_ID,
                 "person_id": None,
                 "type": "integration.event.received",
-                "payload": {"provider": "slack"},
+                "payload": {"provider": "slack", "integration_account_id": ACCOUNT_ID,
+                            "integration_message_id": INTEGRATION_MESSAGE_ID},
             }
         )
-        self.mod._vector_recall = mock.Mock(return_value=[])
+        self.mod.get_integration_account = mock.Mock(
+            return_value=types.SimpleNamespace(agent_id=AGENT_ID, provider="slack", status="active")
+        )
         self.mod.broadcast_event = mock.Mock()
         self.mod.append_audit_entry = mock.Mock()
         self.mod.is_agent_disabled = mock.Mock(return_value=False)
         self.mod.is_privacy_mode = mock.Mock(return_value=False)
-        self.mod._insert_memory = mock.Mock(side_effect=AssertionError("_insert_memory should not be called"))
         self.mod._mark_processed = mock.Mock()
 
     def tearDown(self) -> None:
@@ -114,12 +116,11 @@ class TestPlannerIntegrationEvents(unittest.TestCase):
         self.mod._PROCESSED_EVENTS = self.__class__._orig_processed
         self.mod._is_already_processed = self.__class__._orig_is_already_processed
         self.mod._load_event = self.__class__._orig_load_event
-        self.mod._vector_recall = self.__class__._orig_vector_recall
+        self.mod.get_integration_account = self.__class__._orig_get_integration_account
         self.mod.get_integration_message = self.__class__._orig_get_integration_message
         self.mod.call_responses = self.__class__._orig_call_responses
         self.mod.extract_output_text = self.__class__._orig_extract_output_text
         self.mod.create_action = self.__class__._orig_create_action
-        self.mod._insert_memory = self.__class__._orig_insert_memory
         self.mod._mark_processed = self.__class__._orig_mark_processed
         self.mod.broadcast_event = self.__class__._orig_broadcast_event
         self.mod.append_audit_entry = self.__class__._orig_append_audit_entry
@@ -129,6 +130,7 @@ class TestPlannerIntegrationEvents(unittest.TestCase):
     def _integration_message(self, *, external_thread_id: str | None = "1712345678.000100") -> object:
         return self.IntegrationMessageRecord(
             integration_message_id=INTEGRATION_MESSAGE_ID,
+            integration_account_id=ACCOUNT_ID,
             agent_id=AGENT_ID,
             space_id=SPACE_ID,
             event_id=EVENT_ID,
@@ -180,6 +182,7 @@ class TestPlannerIntegrationEvents(unittest.TestCase):
         planner_user = json.loads(self.mod.call_responses.call_args.kwargs["user"])
         self.assertEqual(planner_user["event"]["type"], "integration.event.received")
         self.assertEqual(planner_user["event"]["text"], "hello from slack")
+        self.assertNotIn("recalled_memories", planner_user)
         self.assertEqual(planner_user["event"]["integration"]["provider"], "slack")
         self.assertEqual(planner_user["event"]["integration"]["channel_type"], "dm")
         self.assertEqual(planner_user["event"]["integration"]["object_type"], "message")
@@ -245,6 +248,11 @@ class TestPlannerIntegrationEvents(unittest.TestCase):
         self.assertEqual(len(thread_context), 1)
         self.assertEqual(thread_context[0]["integration_message_id"], "msg-prior-1")
         self.assertEqual(thread_context[0]["text"], "previous reply")
+        sql, params = self.mod._db.query.call_args.args
+        self.assertEqual(params["integration_account_id"], ACCOUNT_ID)
+        self.assertEqual(params["space_id"], SPACE_ID)
+        self.assertIn("redacted_at IS NULL", sql)
+        self.assertIn("retention_until > now()", sql)
 
     def test_integration_event_without_message_id_is_skipped(self) -> None:
         self.mod.get_integration_message = mock.Mock()
@@ -320,7 +328,7 @@ class TestPlannerIntegrationEvents(unittest.TestCase):
                                 "content": "reply",
                             },
                             "required_scopes": ["message:send"],
-                            "auto_approve": False,
+                            "auto_approve": True,
                         }
                     ],
                 }
@@ -351,6 +359,9 @@ class TestPlannerIntegrationEvents(unittest.TestCase):
         self.mod.create_action.assert_called_once()
         create_kwargs = self.mod.create_action.call_args.kwargs
         self.assertEqual(create_kwargs["request_actor_type"], "planner")
+        self.assertEqual(create_kwargs["policy_mode"], "shadow")
+        self.assertFalse(create_kwargs["manual_auto_approve"])
+        self.assertEqual(create_kwargs["required_scopes"], [])
         self.assertEqual(create_kwargs["request_actor_id"], AGENT_ID)
         self.assertEqual(create_kwargs["request_origin"], self.mod._planner_request_origin(EVENT_ID))
         self.assertEqual(
@@ -358,10 +369,33 @@ class TestPlannerIntegrationEvents(unittest.TestCase):
             self.mod._compute_action_idempotency_key(EVENT_ID, 0, "send_message"),
         )
 
+    def test_synthetic_and_assistant_turns_cannot_request_execution(self) -> None:
+        for event_type, role in [
+            ("transcript_chunk", "assistant"), ("visual.observation", "user"), ("chat.message", "user"),
+        ]:
+            self.assertIsNone(self.mod._live_authority({
+                "type": event_type, "session_id": "session", "device_id": "device", "space_id": SPACE_ID,
+                "payload": {"role": role, "source": "livekit_agent_worker", "session_id": "session",
+                            "input_modality": "text", "text": "send an email"},
+            }))
+        self.mod._db.query.assert_not_called()
+
+    def test_ineligible_events_do_not_reach_planning(self) -> None:
+        from dataclasses import replace
+
+        event = self.mod._load_event.return_value
+        for change in [
+            {"agent_id": "unrelated"}, {"event_id": "unrelated"}, {"space_id": "unrelated"},
+            {"retention_until": "2001-01-01T00:00:00Z"}, {"redacted_at": "2001-01-01T00:00:00Z"},
+            {"direction": "outbound"}, {"contains_phi": True},
+        ]:
+            self.assertFalse(self.mod._integration_eligible(event, replace(self._integration_message(), **change)))
+        self.mod.get_integration_account.return_value.status = "disabled"
+        self.assertFalse(self.mod._integration_eligible(event, self._integration_message()))
+
     def test_duplicate_action_only_event_is_skipped_without_llm_call(self) -> None:
         self.mod._db = mock.Mock()
         self.mod._db.query.side_effect = [
-            [],
             [{"exists": 1}],
         ]
         self.mod._is_already_processed = self.__class__._orig_is_already_processed

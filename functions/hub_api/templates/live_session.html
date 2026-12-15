@@ -8,7 +8,13 @@
     <h1 class="page-title"><i class="fas fa-video"></i> Live Session</h1>
     <p class="text-muted">Type or speak to Marvain and listen to replies. The microphone stays off unless you enable it. Enabled media is retained under your space policy.</p>
   </div>
-  <a class="btn btn-outline" href="{{ url_for('gui_sessions') }}"><i class="fas fa-comments"></i> Sessions</a>
+  <div class="d-flex gap-md flex-wrap">
+    <a class="btn btn-outline" href="{{ url_for('gui_sessions') }}"><i class="fas fa-comments"></i> Sessions</a>
+    <a id="private-briefs-link" class="btn btn-outline" target="_blank" rel="noopener noreferrer"
+       title="Open your private research inbox in a separate tab when you have privacy">
+      <i class="fas fa-lock"></i> Private briefs (new tab)
+    </a>
+  </div>
 </div>
 
 <div class="grid grid-3 mb-lg">
@@ -619,7 +625,7 @@ async function joinLiveSession() {
     const blob = await captureCameraBlob();
     const capturedAt = new Date().toISOString();
     if (!blob) throw new Error('Camera produced an empty frame');
-    const upload = await uploadVisualFrame(blob);
+    const upload = await uploadVisualFrame(blob, cameraSession);
     if (room !== cameraRoom || activeSession !== cameraSession || localVideoTrack !== cameraTrack) {
       return JSON.stringify({ok: false, error: 'camera_or_session_changed'});
     }
@@ -828,13 +834,15 @@ async function captureCameraBlob() {
   return await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
 }
 
-async function uploadVisualFrame(blob) {
+async function uploadVisualFrame(blob, sessionId) {
+  if (!sessionId || activeSession !== sessionId) throw new Error('Camera session changed');
   const spaceSelect = document.getElementById('space_id');
   const selected = spaceSelect.options[spaceSelect.selectedIndex];
   const agentId = selected ? (selected.getAttribute('data-agent-id') || '') : '';
   if (!agentId) throw new Error('Selected space does not expose an agent id for visual artifact storage');
   const form = new FormData();
   form.append('purpose', 'visual');
+  form.append('session_id', sessionId);
   form.append('agent_id', agentId);
   form.append('file', blob, 'live-session-frame.jpg');
   const resp = await fetch(Marvain.path('/api/artifacts/upload'), {method: 'POST', body: form});
@@ -875,16 +883,21 @@ async function publishCurrentVisualObservation() {
   if (!room || !activeSession || !localVideoTrack) {
     throw new Error('Join a session and enable camera first');
   }
+  const cameraSession = activeSession, cameraTrack = localVideoTrack, cameraRoom = room;
   const blob = await captureCameraBlob();
+  const capturedAt = new Date().toISOString();
   if (!blob) throw new Error('Camera produced an empty frame');
-  const upload = await uploadVisualFrame(blob);
+  const upload = await uploadVisualFrame(blob, cameraSession);
+  if (room !== cameraRoom || activeSession !== cameraSession || localVideoTrack !== cameraTrack) {
+    throw new Error('Camera or session changed during upload');
+  }
   const requestId = 'visual-' + Date.now();
   const message = {
     type: 'visual_observation',
     visual_request_id: requestId,
     session_id: activeSession,
     artifact_uri: upload.uri || '',
-    captured_at: new Date().toISOString()
+    captured_at: capturedAt
   };
   const ack = waitForVisualAck(requestId);
   await room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(message)), {reliable: true});
@@ -972,12 +985,14 @@ function renderSessionEvent(event) {
 
 async function refreshEvents() {
   if (!activeSession) return;
+  const requestedSession = activeSession;
   const resp = await fetch(Marvain.path('/api/live-session/' + encodeURIComponent(activeSession) + '/events'));
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
     throw new Error(err.detail || 'Failed to fetch session events');
   }
   const data = await resp.json();
+  if (requestedSession !== activeSession) return;
   (data.events || []).forEach(renderSessionEvent);
 }
 
@@ -991,6 +1006,7 @@ function startEventPolling() {
 
 async function sendChat() {
   if (!activeSession) throw new Error('Join a live session before sending chat');
+  const chatSession = activeSession, chatRoom = room;
   const input = document.getElementById('chat-input');
   const text = input.value.trim();
   if (!text) return;
@@ -1005,6 +1021,9 @@ async function sendChat() {
     throw new Error(err.detail || 'Live session chat failed');
   }
   const data = await resp.json();
+  if (chatSession !== activeSession || room !== chatRoom || data.event.session_id !== chatSession) {
+    throw new Error('Chat session changed before the message could reach the agent');
+  }
   renderSessionEvent(data.event);
   if (room && room.localParticipant && room.localParticipant.publishData) {
     const encoded = new TextEncoder().encode(JSON.stringify({type: 'chat', text: text, session_id: activeSession}));
@@ -1060,12 +1079,20 @@ document.getElementById('cam-select').addEventListener('change', e => {
 });
 
 document.addEventListener('DOMContentLoaded', function() {
+  const space = document.getElementById('space_id');
+  const privateLink = document.getElementById('private-briefs-link');
+  function updatePrivateLink() {
+    const agentId = space.selectedOptions[0]?.dataset.agentId;
+    privateLink.href = Marvain.path('/briefs') + (agentId ? '#agent=' + encodeURIComponent(agentId) : '');
+  }
+  space.addEventListener('change', updatePrivateLink);
+  updatePrivateLink();
   window.Marvain.wsOn('message', function(msg) {
     if (!msg || !msg.type) return;
     const type = String(msg.type);
     const payload = msg.payload || {};
     const event = payload.event || {};
-    if (event.session_id && activeSession && event.session_id !== activeSession) return;
+    if (!activeSession || event.session_id !== activeSession) return;
     if (event.event_id) {
       renderSessionEvent(event);
       return;

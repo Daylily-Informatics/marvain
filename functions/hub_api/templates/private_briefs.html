@@ -1,0 +1,376 @@
+{% extends "base.html" %}
+{% block title %}Private briefs · Marvain{% endblock %}
+{% block head %}
+<style>
+#briefs [hidden] {display:none!important}
+#briefs .row:not([hidden]) {display:flex; flex-wrap:wrap; gap:.7rem; align-items:center; margin:.75rem 0}
+#briefs .row > label {display:grid; gap:.3rem}
+#briefs .entry {display:flex; align-items:center; justify-content:space-between; gap:.6rem; padding:.65rem 0;
+  border-top:1px solid var(--color-border)}
+#briefs fieldset {border:none; padding:0; margin:0; min-width:0}
+#briefs summary {cursor:pointer}
+#briefs .columns {display:grid; grid-template-columns:minmax(15rem,1fr) minmax(0,2fr); gap:1rem; align-items:start}
+#briefs #brief-body {white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.55}
+#briefs .form-input {max-width:100%}
+#briefs .dest {border-top:1px solid var(--color-border); padding:.6rem 0}
+#briefs .dest input[type=text] {width:21rem; max-width:100%}
+#briefs #brief-status[data-error=true] {color:var(--color-error)}
+@media (max-width: 800px) {#briefs .columns {grid-template-columns:1fr}}
+</style>
+{% endblock %}
+{% block content %}
+<div id="briefs">
+  <div class="page-header">
+    <div><h1 class="page-title">Private briefs</h1>
+      <p class="text-muted">Open a brief when you have privacy. Read and timing choices carry across devices.</p></div>
+    <label>Agent <select class="form-select" id="brief-agent"><option value="">Choose an agent</option></select></label>
+  </div>
+  <p id="brief-status" role="status" aria-live="polite">Choose an agent to see your inbox.</p>
+  <fieldset id="brief-controls" disabled>
+    <details class="card mb-lg" id="brief-preferences">
+      <summary class="card-body"><strong>Delivery preferences</strong> · <span id="brief-mode">No agent selected</span></summary>
+      <form class="card-body" id="brief-settings" autocomplete="off">
+        <label><input type="checkbox" id="brief-silence" checked> Silence all offers, including time-sensitive changes</label>
+        <p class="text-muted">You can still open a brief here. Empty quiet hours leave the entire day available.</p>
+        <div class="row">
+          <label>Time zone <input type="text" id="brief-timezone" class="form-input" required placeholder="IANA zone"></label>
+          <label>Quiet from <input type="time" id="brief-start" class="form-input"></label>
+          <label>Until <input type="time" id="brief-end" class="form-input"></label>
+        </div>
+        <label><input type="checkbox" id="brief-changes"> Allow interruptions for a verified earlier deadline that cannot wait</label>
+        <h3>Allowed destinations</h3>
+        <p class="text-muted">Use enrollment IDs issued for your verified destinations. Uncheck a retired device and save.
+          No address, password or token belongs here.</p>
+        <p class="text-muted">A full copy stays with the provider after access changes. Choose only one of title
+          and full copy. Both require permission from every source.</p>
+        <div id="brief-destinations"></div>
+        <button class="btn btn-primary" type="submit">Save preferences</button>
+      </form>
+    </details>
+    <div class="columns">
+      <section class="card">
+        <div class="card-header"><h2 class="card-title">Your inbox</h2>
+          <button class="btn btn-outline btn-sm" id="brief-refresh">Refresh</button></div>
+        <div class="card-body">
+          <div id="brief-list"></div>
+          <button class="btn btn-outline btn-sm" id="brief-more" hidden>Older briefs</button>
+        </div>
+      </section>
+      <section class="card" id="brief-detail" hidden>
+        <div class="card-header"><h2 class="card-title" id="brief-title"></h2>
+          <button class="btn btn-outline btn-sm" id="brief-hide">Hide</button></div>
+        <div class="card-body">
+          <div id="brief-body"></div>
+          <details>
+            <summary>Correct a claim</summary>
+            <form id="brief-correction" autocomplete="off">
+              <p class="text-muted">Your correction stays with the original. Full-copy delivery stops for an annotated brief.</p>
+              <label>Claim number <input type="number" min="1" id="brief-number" required></label>
+              <label>Correction <textarea rows="3" id="brief-note" required></textarea></label>
+              <button class="btn btn-primary" type="submit">Save my correction</button>
+            </form>
+          </details>
+          <div id="brief-actions">
+            <div class="row">
+              <button data-act="read" class="btn btn-primary">Mark read</button>
+              <button data-act="dismiss" class="btn btn-outline">Dismiss</button>
+              <button data-act="complete" class="btn btn-outline">Mark complete</button>
+            </div>
+            <div class="row">
+              <label>Remind me after (device time) <input type="datetime-local" id="brief-until" class="form-input"></label>
+              <button data-act="defer" class="btn btn-outline">Defer</button>
+              <button data-act="resume" id="brief-resume" class="btn btn-outline">Clear deferral</button>
+            </div>
+          </div>
+          <div class="row">How was the timing?
+            <button data-act="too_early" class="btn btn-outline btn-sm">Too early</button>
+            <button data-act="well_timed" class="btn btn-outline btn-sm">Good</button>
+            <button data-act="too_late" class="btn btn-outline btn-sm">Too late</button>
+          </div>
+          <p class="text-muted">Feedback leaves the brief unread if it was unread. Choose Too early or Too late
+            to adjust future quiet hours separately.</p>
+          <form id="brief-timing" hidden>
+            <strong>Adjust future offers on all devices?</strong>
+            <p class="text-muted" id="brief-timing-note"></p>
+            <div class="row">
+              <label>Quiet from <input type="time" id="brief-timing-start" class="form-input" required></label>
+              <label>Until <input type="time" id="brief-timing-end" class="form-input" required></label>
+            </div>
+            <div class="row">
+              <button type="submit" class="btn btn-primary">Apply daily quiet hours</button>
+              <button type="button" id="brief-timing-skip" class="btn btn-outline">Keep current settings</button>
+            </div>
+          </form>
+          <details>
+            <summary>Delivery choices and receipts</summary>
+            <p class="text-muted">Eligibility uses current permissions. Provider acceptance is separate from a read receipt.
+              A Dot or satellite client must retrieve its own offer.</p>
+            <div id="brief-choices"></div>
+            <ul id="brief-history"></ul>
+          </details>
+        </div>
+      </section>
+    </div>
+  </fieldset>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+  const el = key => document.getElementById('brief-' + key);
+  const agent = el('agent');
+  const controls = el('controls');
+  const link = new URLSearchParams(location.hash.slice(1));
+  const labels = {inbox:'Marvain inbox', dot:'Private Dot', satellite:'Private satellite', email:'Email',
+                  slack:'Slack direct message', sms:'SMS', push:'Mobile push'};
+  const external = ['email','slack','sms','push'];
+  let revision, selected, next, savedSettings, timingFeedback, busy = false;
+  function status(message, error=false) {
+    el('status').textContent = message;
+    el('status').dataset.error = String(error);
+  }
+  function hide() {
+    selected = null;
+    el('timing').hidden = true; timingFeedback = null;
+    el('detail').hidden = true;
+    for (const id of ['title','body','choices','history']) el(id).replaceChildren();
+    el('until').value = ''; el('correction').reset();
+  }
+  async function run(fn) {
+    if (busy) return;
+    busy = true; controls.disabled = true; agent.disabled = true;
+    try { await fn(); }
+    catch (error) { hide(); status(error.message, true); }
+    finally { busy = false; controls.disabled = !agent.value || revision === undefined; agent.disabled = false; }
+  }
+  async function api(path, method='GET', body) {
+    const options = {method, cache:'no-store', credentials:'same-origin'};
+    if (body !== undefined) {
+      options.headers = {'Content-Type':'application/json'};
+      options.body = JSON.stringify(body);
+    }
+    const response = await fetch(Marvain.path(path), options);
+    if (!response.ok) {
+      if (response.status === 409) throw new Error('Your inbox changed. Refresh and review before trying again.');
+      if (response.status === 422) {
+        const data = await response.json();
+        throw new Error(typeof data.detail === 'string' ? data.detail : 'Check the time zone, quiet hours and enrollment IDs.');
+      }
+      if (response.status === 404) throw new Error('This brief is unavailable.');
+      throw new Error('Private inbox request failed (' + response.status + ').');
+    }
+    return response.json();
+  }
+  const root = () => '/v1/briefs/' + encodeURIComponent(agent.value);
+  const describe = value => value.replaceAll('_',' ');
+  const date = iso => new Date(iso).toLocaleString();
+  function button(label, fn) {
+    const node = document.createElement('button');
+    node.className = 'btn btn-outline btn-sm'; node.type = 'button'; node.textContent = label;
+    node.addEventListener('click', () => run(fn));
+    return node;
+  }
+  function showPreferences(data) {
+    revision = data.revision;
+    const settings = data.settings;
+    savedSettings = settings;
+    el('mode').textContent = !settings ? 'No destinations configured' : settings.silence ? 'Silenced' :
+      settings.destinations.length + ' selected';
+    el('silence').checked = !settings || settings.silence;
+    el('changes').checked = !!settings?.allow_material_changes;
+    el('timezone').value = settings ? settings.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone;
+    el('start').value = settings?.quiet_start || '';
+    el('end').value = settings?.quiet_end || '';
+    el('destinations').replaceChildren();
+    for (const [channel,name] of Object.entries(labels)) {
+      const entry = settings?.destinations.find(d => d.channel === channel);
+      const div = document.createElement('div'); div.className = 'dest';
+      const enabled = document.createElement('input'); enabled.type = 'checkbox'; enabled.checked = !!entry;
+      enabled.id = 'brief-on-' + channel;
+      const label = document.createElement('label'); label.append(enabled,' ' + name); div.append(label);
+      const group = document.createElement('div'); group.className = 'row';
+      function field(key, text, type) {
+        const input = document.createElement('input');
+        input.type = type; input.id = 'brief-' + key + '-' + channel;
+        const box = document.createElement('label');
+        if (type === 'text') {
+          input.className = 'form-input'; input.value = entry?.[key] || ''; input.required = true;
+          box.append(text,input);
+        } else {input.checked = !!entry?.[key]; box.append(input,text);}
+        group.append(box);
+      }
+      if (external.includes(channel)) field('enrollment_id','Enrollment ID','text');
+      if (['slack','email','sms'].includes(channel)) field('integration_account_id','Account ID','text');
+      if (['dot','email'].includes(channel)) field('allow_title','Allow a nonsensitive title in private','checkbox');
+      if (['email','slack'].includes(channel)) field('receive_full_copy','Allow a full private copy','checkbox');
+      function toggle() {
+        group.hidden = !enabled.checked;
+        group.querySelectorAll('input').forEach(i => i.disabled = group.hidden);
+      }
+      enabled.addEventListener('change', toggle); toggle(); div.append(group); el('destinations').append(div);
+    }
+  }
+  el('settings').addEventListener('submit', event => {
+    event.preventDefault();
+    run(async () => {
+      const destinations = [];
+      for (const channel of Object.keys(labels)) {
+        if (!el('on-' + channel).checked) continue;
+        const d = {channel};
+        for (const key of ['enrollment_id','integration_account_id','allow_title','receive_full_copy']) {
+          const input = el(key + '-' + channel);
+          if (input) d[key] = input.type === 'checkbox' ? input.checked : input.value.trim();
+        }
+        destinations.push(d);
+      }
+      const settings = {timezone:el('timezone').value.trim(), quiet_start:el('start').value || null,
+        quiet_end:el('end').value || null, silence:el('silence').checked,
+        allow_material_changes:el('changes').checked, destinations};
+      showPreferences(await api(root() + '/preferences','PUT',{revision,settings}));
+      hide(); status('Preferences saved. Open a brief to see the current choices.');
+    });
+  });
+  function summarize(item) {
+    if (item.completed) return 'Completed';
+    if (item.disposition) return describe(item.disposition);
+    if (item.read_at) return 'Read';
+    if (item.deferred_until && new Date(item.deferred_until) > new Date()) return 'Deferred until ' + date(item.deferred_until);
+    return 'Unread';
+  }
+  async function list(older=false) {
+    if (!older) el('list').replaceChildren();
+    const page = await api(root() + (older ? '?before=' + encodeURIComponent(next) : ''));
+    for (const item of page.items) {
+      const div = document.createElement('div'); div.className = 'entry'; div.dataset.id = item.brief_id;
+      const text = document.createElement('span'); text.textContent = date(item.created_at) + ' · ' + summarize(item);
+      div.append(text,button('Open', () => open(item.brief_id))); el('list').append(div);
+    }
+    next = page.next_before;
+    el('more').hidden = !next;
+    if (!el('list').children.length && !next) el('list').textContent = 'No briefs available.';
+  }
+  async function open(id) {
+    hide();
+    const result = await api(root() + '/' + encodeURIComponent(id));
+    if (document.hidden) return;
+    selected = result.state;
+    el('title').textContent = result.brief.title;
+    el('body').textContent = result.brief.body;
+    el('actions').hidden = !!selected.closed_at || result.brief.completed;
+    el('resume').hidden = !selected.deferred_until;
+    const suggested = result.recommendation;
+    const summary = document.createElement('p');
+    summary.textContent = 'Suggested · ' + labels[suggested.channel] + ' · ' + describe(suggested.reason);
+    el('choices').append(summary);
+    for (const [channel,decision] of Object.entries(result.decisions)) {
+      const row = document.createElement('div'); row.className = 'entry';
+      row.textContent = labels[channel] + ' · ' + describe(decision.reason);
+      if (external.includes(channel) && decision.outcome === 'eligible') {
+        row.append(button(decision.full_copy ? 'Send full copy' : 'Send notice', async () => {
+          const payload = {operation_id:crypto.randomUUID(), revision:selected.revision,
+                           preference_revision:result.preference_revision, channel};
+          const response = await api(root() + '/' + id + '/dispatch','POST',payload);
+          hide(); status(describe(response.receipt.outcome) + ' · ' + describe(response.receipt.reason));
+        }));
+      }
+      el('choices').append(row);
+    }
+    for (const receipt of result.receipts) {
+      const line = document.createElement('li');
+      line.textContent = [date(receipt.recorded_at), labels[receipt.channel] || describe(receipt.operation),
+                          describe(receipt.outcome),describe(receipt.reason)].join(' · ');
+      el('history').append(line);
+    }
+    el('detail').hidden = false;
+    status('Brief opened privately. Mark read separately.');
+  }
+  el('correction').addEventListener('submit', event => {
+    event.preventDefault();
+    run(async () => {
+      const id = selected.brief_id;
+      await api('/v1/research/' + encodeURIComponent(agent.value) + '/briefs/' + id + '/corrections', 'POST', {
+        operation_id:crypto.randomUUID(), claim_number:Number(el('number').value), correction:el('note').value
+      });
+      hide(); status('Correction saved. Open the brief to read it alongside the original.');
+    });
+  });
+  function offerTiming(receipt) {
+    if (!savedSettings) {
+      el('preferences').open = true;
+      status('Feedback recorded. Save a time zone and quiet hours in Delivery preferences to apply them.');
+      return;
+    }
+    const early = receipt.operation === 'too_early';
+    timingFeedback = receipt.operation_id;
+    const start = el('timing-start'), end = el('timing-end');
+    start.value = savedSettings.quiet_start || '';
+    end.value = savedSettings.quiet_end || '';
+    start.readOnly = !!start.value && early;
+    end.readOnly = !!end.value && !early;
+    const instruction = !start.value ? 'Choose both times.' :
+      early ? 'Extend quiet hours by choosing a later end.' : 'Extend quiet hours by choosing an earlier start.';
+    el('timing-note').textContent = 'Feedback recorded. ' + instruction + ' Times use ' + savedSettings.timezone +
+      '. Silence, destinations and deadline exceptions stay as configured.';
+    el('timing').hidden = false;
+    status('Feedback recorded. Quiet hours stay unchanged until you apply them.');
+  }
+  el('timing-skip').addEventListener('click', () => {
+    el('timing').hidden = true; timingFeedback = null;
+    status('Feedback recorded. Quiet hours unchanged.');
+  });
+  el('timing').addEventListener('submit', event => {
+    event.preventDefault();
+    run(async () => {
+      const payload = {feedback_id:timingFeedback, preference_revision:revision,
+        quiet_start:el('timing-start').value, quiet_end:el('timing-end').value};
+      const data = await api(root() + '/' + selected.brief_id + '/timing','PUT',payload);
+      revision = data.revision; savedSettings = data.settings;
+      el('start').value = savedSettings.quiet_start;
+      el('end').value = savedSettings.quiet_end;
+      hide();
+      status('Daily quiet hours saved across your devices for this agent. ' + savedSettings.quiet_start +
+        ' to ' + savedSettings.quiet_end + ' in ' + savedSettings.timezone + '.');
+    });
+  });
+  document.querySelectorAll('#briefs [data-act]').forEach(node => node.addEventListener('click', () => run(async () => {
+    const payload = {operation_id:crypto.randomUUID(),revision:selected.revision,action:node.dataset.act};
+    if (payload.action === 'defer') {
+      if (!el('until').value) {status('Choose a future time.',true);return;}
+      payload.until = new Date(el('until').value).toISOString();
+    }
+    const response = await api(root() + '/' + selected.brief_id + '/actions','POST',payload);
+    if (selected && ['too_early','too_late'].includes(response.receipt.operation)) {
+      offerTiming(response.receipt);
+      return;
+    }
+    const entry = Array.from(el('list').children).find(div => div.dataset.id === selected?.brief_id);
+    if (entry && response.receipt.reason !== 'timing_feedback') {
+      entry.firstChild.textContent = date(selected.created_at) + ' · ' + describe(response.receipt.operation) + ' recorded';
+    }
+    hide(); status('Recorded ' + describe(response.receipt.operation) + '.');
+  })));
+  async function load() {
+    hide(); revision = undefined; el('list').replaceChildren(); el('preferences').open = false;
+    el('destinations').replaceChildren(); el('mode').textContent = 'No preferences loaded';
+    if (!agent.value) {status('Choose an agent to see your inbox.');return;}
+    showPreferences(await api(root() + '/preferences'));
+    await list(); status('Ready. Choose Open when you have privacy.');
+    if (link.get('agent') === agent.value && link.has('brief')) {
+      const id = link.get('brief');
+      if (/^[0-9a-f-]{36}$/i.test(id)) el('list').prepend(button('Open linked brief', () => open(id)));
+    }
+  }
+  agent.addEventListener('change', () => run(load));
+  el('refresh').addEventListener('click', () => run(load));
+  el('more').addEventListener('click', () => run(() => list(true)));
+  el('hide').addEventListener('click', hide);
+  document.addEventListener('visibilitychange', () => {if (document.hidden) hide();});
+  window.addEventListener('pagehide', hide);
+  run(async () => {
+    const data = await api('/v1/agents');
+    for (const item of data.agents) if (!item.disabled) agent.add(new Option(item.name,item.agent_id));
+    if (link.has('agent')) {agent.value = link.get('agent');if (agent.value) await load();}
+  });
+})();
+</script>
+{% endblock %}

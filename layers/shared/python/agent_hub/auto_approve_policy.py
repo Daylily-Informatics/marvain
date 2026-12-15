@@ -98,6 +98,7 @@ def evaluate_auto_approve(
     action_kind: str,
     action_required_scopes: list[str],
     now_utc: datetime | None = None,
+    required_policy_id: str | None = None,
 ) -> PolicyDecision:
     now = now_utc or datetime.now(tz=UTC)
     try:
@@ -119,6 +120,8 @@ def evaluate_auto_approve(
         return PolicyDecision(matched=False, policy_id=None, reason="policy_table_unavailable")
 
     for row in rows:
+        if required_policy_id is not None and str(row.get("policy_id")) != required_policy_id:
+            continue
         if not _kind_match(str(row.get("action_kind") or ""), action_kind):
             continue
 

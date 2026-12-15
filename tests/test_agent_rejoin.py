@@ -399,7 +399,10 @@ class TestAgentWorkerMemoryCalls(unittest.TestCase):
         worker = self.worker
         response = mock.Mock()
         response.ok = True
-        response.json.return_value = {"memory_id": "memory-1"}
+        response.json.return_value = {
+            "memory_id": "memory-1", "status": "pending",
+            "source_event_id": "event-1", "semantic_sync_id": "pending-operation",
+        }
 
         with (
             mock.patch.dict(
@@ -413,7 +416,7 @@ class TestAgentWorkerMemoryCalls(unittest.TestCase):
                 space_id="space-1",
                 content="Remember the pantry light is flickering.",
                 tier="episodic",
-                metadata={"source": "livekit_agent_worker", "role": "user"},
+                metadata={"source": "livekit_agent_worker", "role": "user", "input_modality": "text"},
                 source_event_id="event-1",
                 session_id="session-1",
             )
@@ -424,6 +427,7 @@ class TestAgentWorkerMemoryCalls(unittest.TestCase):
         self.assertEqual(kwargs["json"]["source_event_id"], "event-1")
         self.assertEqual(kwargs["json"]["session_id"], "session-1")
         self.assertEqual(kwargs["json"]["metadata"]["source"], "livekit_agent_worker")
+        self.assertEqual(kwargs["json"]["modality"], "text")
 
 
 if __name__ == "__main__":

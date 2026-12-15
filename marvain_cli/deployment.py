@@ -961,6 +961,37 @@ def deployment_resources(*, ctx: Any) -> dict[str, Any]:
     return {"stack": ctx.env.stack_name, "resources": {k: v[1] for k, v in resources.items()}}
 
 
+_RESEARCH_MIGRATIONS = (
+    "20261215_120000_research.sql",
+    "20261215_120001_brief_delivery.sql",
+)
+
+
+def migrate_research(*, ctx: Any) -> dict[str, Any]:
+    """Apply both additive projections atomically to an existing pre-research database."""
+    from marvain_cli.ops import _db_outputs, _split_sql
+
+    _require_operator(ctx.env.aws_profile, ctx.env.aws_region)
+    directory = Path(__file__).resolve().parents[1] / "sql" / "migrations"
+    statements = [
+        statement for filename in _RESEARCH_MIGRATIONS
+        for statement in _split_sql((directory / filename).read_text(encoding="utf-8"))
+    ]
+    cluster, owner_secret, database = _db_outputs(ctx, dry_run=False, owner=True)
+    client = boto3.Session(profile_name=ctx.env.aws_profile, region_name=ctx.env.aws_region).client("rds-data")
+    target = {"resourceArn": cluster, "secretArn": owner_secret}
+    tx = client.begin_transaction(**target, database=database)["transactionId"]
+    try:
+        for statement in statements:
+            client.execute_statement(**target, database=database, transactionId=tx, sql=statement)
+    except Exception:
+        client.rollback_transaction(**target, transactionId=tx)
+        raise
+    result = client.commit_transaction(**target, transactionId=tx)
+    return {"stack": ctx.env.stack_name, "database": database, "migrations": list(_RESEARCH_MIGRATIONS),
+            "transaction_status": result["transactionStatus"]}
+
+
 def grant_operational_access(*, ctx: Any) -> dict[str, str]:
     """Grant the Marvain app login only its existing operational tables."""
     from marvain_cli.ops import _db_outputs
@@ -994,7 +1025,10 @@ def grant_operational_access(*, ctx: Any) -> dict[str, str]:
                 public.recognition_hypotheses, public.recognition_decisions, public.biometric_projections,
                 public.presence_assertions, public.recognition_no_matches, public.faceprints,
                 public.voiceprints, public.identity_checks, public.biometric_projection_revocations,
-                public.recognition_consent_changes
+                public.recognition_consent_changes,
+                public.research_positions, public.research_index, public.research_passages, public.research_results,
+                public.research_topics,
+                public.brief_inbox, public.brief_preferences, public.brief_receipts
             TO marvain_operational;
         END $marvain$""",
     )

@@ -147,6 +147,7 @@ def test_live_session_chat_persists_to_real_session_events() -> None:
     ]
     mod._get_db = mock.Mock(return_value=fake_db)
 
+    mod._authorize_browser_capture = mock.Mock()
     response = client.post(
         "/api/live-session/22222222-2222-2222-2222-222222222222/chat",
         json={"text": "Remember the pantry light is flickering."},
@@ -156,19 +157,16 @@ def test_live_session_chat_persists_to_real_session_events() -> None:
     body = response.json()
     assert body["event"]["type"] == "chat.message"
     assert body["event"]["payload"]["text"] == "Remember the pantry light is flickering."
-    assert body["event"]["memory_candidate_id"]
+    mod._authorize_browser_capture.assert_called_once()
+    assert "memory_candidate_id" not in body["event"]
+    fake_db.execute.assert_called_once()
     event_sql, insert_params = fake_db.execute.call_args_list[0].args
-    candidate_sql, candidate_params = fake_db.execute.call_args_list[1].args
     assert "INSERT INTO events" in event_sql
-    assert "INSERT INTO memory_candidates" in candidate_sql
     assert insert_params["session_id"] == "22222222-2222-2222-2222-222222222222"
     assert insert_params["agent_id"] == "33333333-3333-3333-3333-333333333333"
     assert insert_params["space_id"] == "44444444-4444-4444-4444-444444444444"
-    assert candidate_params["event_id"] == body["event"]["event_id"]
-    assert candidate_params["session_id"] == "22222222-2222-2222-2222-222222222222"
-    assert candidate_params["agent_id"] == "33333333-3333-3333-3333-333333333333"
-    assert candidate_params["space_id"] == "44444444-4444-4444-4444-444444444444"
-    mod.broadcast_event.assert_called_once()
+    assert insert_params["event_id"] == body["event"]["event_id"]
+    mod.broadcast_event.assert_not_called()
 
 
 def test_live_session_events_reads_persisted_session_rows() -> None:

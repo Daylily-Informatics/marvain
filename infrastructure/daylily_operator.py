@@ -63,6 +63,7 @@ operator = policy(
     allow("secretsmanager:GetSecretValue", [arn("secretsmanager","secret:marvain-greenfield-tapdb-dev/"+s+"-??????") for s in ("openai","livekit")]),
     allow("secretsmanager:CreateSecret secretsmanager:PutSecretValue secretsmanager:GetSecretValue secretsmanager:UpdateSecret "
           "secretsmanager:TagResource secretsmanager:DescribeSecret", secrets),
+    allow("secretsmanager:UpdateSecretVersionStage", arn("secretsmanager","secret:marvain4-prod/v4-bindings-??????")),
     allow("s3:GetObject s3:GetBucketLocation s3:ListBucket s3:PutObject", [bucket,bucket+"/*"]),
     allow("rds-data:*",arn("rds","cluster:marvain4-prod-*")),
     allow("cloudformation:DescribeStacks","arn:aws:cloudformation:us-east-1:670484050738:stack/marvain-greenfield-tapdb-dev/*"),

@@ -1,0 +1,202 @@
+{% extends "base.html" %}
+{% block title %}Research · Marvain{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div><h1 class="page-title">Research</h1>
+  <p class="text-muted">Compare saved evidence or read a source once. Drafts stay here until you choose to save a private brief.</p></div>
+  <a class="btn btn-outline" href="{{ url_for('gui_briefs') }}">Private briefs</a>
+</div>
+<div class="card mb-lg"><div class="card-body">
+  <label for="desk">Agent</label> <select id="desk"><option value="">Choose an agent</option></select>
+  <p id="status" role="status" aria-live="polite"></p>
+  <form id="ask" autocomplete="off">
+    <fieldset id="options" disabled>
+      <label for="question">Question</label>
+      <textarea id="question" maxlength="2000" rows="3" required
+        placeholder="Which ideas address missed words and missed visual details? What has actually shipped?"></textarea>
+      <label for="audience">Prepare for</label>
+      <select id="audience"><option value="private">Me privately</option><option value="team">Team draft</option><option value="shared">Shared room draft</option></select>
+      <label for="mode">Method</label>
+      <select id="mode"><option value="excerpts">Local excerpts</option><option value="synthesis">Compare with the authorized model</option></select>
+      <label><input id="history" type="checkbox" checked> Include earlier revisions</label>
+      <label><input id="save" type="checkbox"> Save to my private inbox</label>
+      <p class="text-muted">Choose sources below or leave them unselected to use all eligible sources that permit comparison. A draft sends nothing. Model synthesis sends permitted passages and your private question to the configured provider.</p>
+      <button class="btn btn-primary" type="submit">Research</button>
+      <details class="mt-lg">
+        <summary>Private follow-up on imported changes</summary>
+        <p id="topic-state" role="status"></p>
+        <p>Choose at least two sources, a private question and a method. Authorize Marvain to compare new matching passages when you import changes. She can save a private inbox brief until the time you choose. No schedule or external messages.</p>
+        <label>Ends at (device time) <input type="datetime-local" id="expires"></label>
+        <button id="authorize-topic" type="button" class="btn btn-outline">Authorize this comparison</button>
+        <button id="stop-topic" type="button" class="btn btn-outline" hidden>Stop follow-up</button>
+      </details>
+    </fieldset>
+  </form>
+</div></div>
+<section id="result" hidden class="card mb-lg"><div class="card-body"><h2 id="heading">Evidence</h2>
+  <div id="answer" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+  <p id="coverage"></p>
+</div></section>
+<section class="card"><div class="card-header"><h2>Sources and coverage</h2></div>
+<div class="card-body">
+  <p>Each import reads one provider page. Reaching the end means the provider returned no next page. Earlier revisions or attachments can still be missing.</p>
+  <div id="sources"></div>
+</div></section>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+  const el = id => document.getElementById(id);
+  const desk = el('desk');
+  let pending = false, retry = null;
+  function element(tag, content, parent) {
+    const node = document.createElement(tag);
+    node.textContent = content;
+    parent.append(node);
+    return node;
+  }
+  function clear() {
+    el('answer').textContent = el('coverage').textContent = '';
+    el('result').hidden = true;
+  }
+  async function api(path, body) {
+    const options = {cache:'no-store'};
+    if (body) Object.assign(options, {method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const response = await fetch(Marvain.path(path), options);
+    const data = await response.json();
+    if (!response.ok) throw Error(typeof data.detail === 'string' ? data.detail : 'Request failed. Review your selection.');
+    return data;
+  }
+  const root = () => '/v1/research/' + encodeURIComponent(desk.value);
+  async function run(task) {
+    if (pending) return;
+    pending = desk.disabled = el('options').disabled = true;
+    el('sources').inert = true;
+    clear();
+    el('status').textContent = 'Working…';
+    try { el('status').textContent = await task(); }
+    catch (e) { el('status').textContent = e.message; }
+    finally {
+      pending = desk.disabled = el('sources').inert = false;
+      el('options').disabled = !desk.value;
+    }
+  }
+  function show(title, text, detail) {
+    if (document.hidden) return;
+    el('heading').textContent = title;
+    el('answer').textContent = text;
+    el('coverage').textContent = detail;
+    el('result').hidden = false;
+  }
+  function button(parent, title, task) {
+    const b = element('button', title, parent);
+    b.type = 'button'; b.className = 'btn btn-outline'; b.onclick = () => run(task);
+  }
+  function topicState(result) {
+    const state = el('topic-state');
+    state.textContent = 'Follow-up · ' + result.state + (result.expires_at ? ' · ' + new Date(result.expires_at).toLocaleString() : '');
+    el('stop-topic').hidden = !result.operation_id;
+    el('stop-topic').dataset.id = result.operation_id || '';
+    el('authorize-topic').disabled = ['active','unavailable'].includes(result.state);
+  }
+  const selection = () => Array.from(el('sources').querySelectorAll('input:checked'), n => n.value);
+  el('authorize-topic').onclick = () => run(async () => {
+    const expiry = new Date(el('expires').value);
+    if (el('audience').value !== 'private' || !el('question').value.trim() || selection().length < 2 ||
+        !el('expires').value || !(expiry > new Date())) {
+      throw Error('Choose private, enter a question, select at least two sources and set an end time in the future.');
+    }
+    const result = await api(root() + '/topic', {operation_id:crypto.randomUUID(),
+      question:el('question').value, mode:el('mode').value, source_ids:selection(), expires_at:expiry.toISOString()});
+    topicState(result);
+    return 'Follow-up authorized for imported changes.';
+  });
+  el('stop-topic').onclick = () => run(async () => {
+    topicState(await api(root() + '/topic/' + encodeURIComponent(el('stop-topic').dataset.id) + '/stop', {}));
+    return 'Follow-up stopped.';
+  });
+  async function load() {
+    const sources = el('sources');
+    const chosen = new Set(Array.from(sources.querySelectorAll('input:checked'), n => n.value));
+    sources.replaceChildren();
+    topicState({state:'off'});
+    if (!desk.value) return 'Choose an agent to start.';
+    const data = await api(root() + '/sources');
+    topicState(await api(root() + '/topic'));
+    for (const s of data.sources) {
+      const panel = element('fieldset', '', sources);
+      const label = element('label', '', panel);
+      if (s.search) {
+        const input = element('input', '', label);
+        input.type = 'checkbox'; input.value = s.source_id; input.checked = chosen.has(s.source_id);
+      }
+      label.append(document.createTextNode(' ' + s.provider + ' · ' + s.status + ' · ' + s.source_id));
+      element('p', 'Account ' + s.account_id + (s.search ? ' · Searchable' : ' · Search unavailable'), panel);
+      if (s.is_session) {
+        if (s.collect) button(panel, 'Import session with identity check', async () => {
+          const response = await Marvain.sensitiveFetch(root() + '/sources/' + s.source_id + '/import-session',
+            {method:'POST', cache:'no-store'});
+          if (!response.ok) throw Error('Session import unavailable. Review consent and export permissions.');
+          const imported = await response.json();
+          return 'Session import processed. ' + imported.returned + ' authorized memories returned.';
+        });
+        continue;
+      }
+      for (const lane of ['history','changes']) {
+        const info = s.lanes[lane];
+        if (info) {
+          element('p', lane + ' · ' + info.pages + ' pages · ' + (info.at_end ? 'end of pass' : 'in progress') +
+            ' · ' + info.updated_at + (info.gaps.length ? ' · Gaps — ' + info.gaps.join(', ') : ''), panel);
+        }
+        if (!s.collect || !s.archive || (lane === 'changes' && !info) || (lane === 'history' && info?.at_end)) continue;
+        button(panel, lane === 'history' ? 'Import next page' : 'Read changes', async () => {
+          const page = await api(root() + '/sources/' + s.source_id + '/sync', {lane, position:info?.position || null});
+          await load();
+          return 'Page processed. ' + page.returned + ' records returned.' + (page.follow_up ? ' Follow-up · ' + page.follow_up : '');
+        });
+      }
+      if (s.collect && !s.archive) button(panel, 'Read once', async () => {
+        if (!el('question').value.trim() || el('audience').value !== 'private') throw Error('Enter a private question first.');
+        const page = await api(root() + '/sources/' + s.source_id + '/read', {question:el('question').value});
+        show('Read once', page.matches.map(x => x.excerpt + '\n' + x.uri + ' · ' + x.revision).join('\n\n'),
+          'First page only. ' + page.returned + ' matches. ' + page.gaps.join(', '));
+        return 'No copy saved.';
+      });
+    }
+    return data.sources.length ? 'Choose a source or ask across permitted material.' :
+      'No sources granted for this identity. Connecting an account alone grants no research access.';
+  }
+  desk.onchange = () => {
+    retry = null; el('question').value = ''; el('sources').replaceChildren();
+    run(load);
+  };
+  el('audience').onchange = () => {
+    clear(); retry = null; el('question').value = ''; el('save').checked = false; el('save').disabled = el('audience').value !== 'private';
+  };
+  el('ask').onsubmit = e => {
+    e.preventDefault();
+    run(async () => {
+      const ids = selection();
+      const query = {question:el('question').value, mode:el('mode').value, history:el('history').checked,
+        audience:el('audience').value, save:el('save').checked, source_ids:ids.length ? ids : null};
+      const key = JSON.stringify(query);
+      if (retry?.key !== key) retry = {key, id:crypto.randomUUID()};
+      const data = await api(root() + '/answers', {...query,operation_id:retry.id});
+      retry = null;
+      show(data.brief_id ? 'Saved private brief' : 'Unsent answer', data.body,
+        (data.coverage || []).map(s => s.provider + ' · ' + s.returned + ' returned' +
+          (s.is_session ? ' · selected session only' : s.lanes.history?.at_end ? '' : ' · incomplete history') +
+          Object.values(s.lanes).flatMap(l => l.gaps).map(g => ' · ' + g).join('')).join(' / '));
+      return data.returned + ' passages returned.';
+    });
+  };
+  document.addEventListener('visibilitychange', () => {if (document.hidden) clear();});
+  window.addEventListener('pagehide', () => {clear(); el('question').value=''; retry=null;});
+  run(async () => {
+    for (const a of (await api('/v1/agents')).agents) if (!a.disabled) desk.add(new Option(a.name, a.agent_id));
+    if (desk.options.length === 2) desk.selectedIndex = 1;
+    return load();
+  });
+})();
+</script>
+{% endblock %}
