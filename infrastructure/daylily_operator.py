@@ -105,6 +105,10 @@ infra = policy(
           "cloudwatch:PutDashboard cloudwatch:PutMetricAlarm cloudwatch:DescribeAlarms cloudwatch:GetDashboard cloudwatch:ListTagsForResource "
           "cloudwatch:TagResource logs:CreateLogGroup logs:DescribeLogGroups logs:PutRetentionPolicy logs:TagResource logs:ListTags* "
           "secretsmanager:ListSecretVersionIds", "*",VIA),
+    allow("apigateway:TagResource", [
+        "arn:aws:apigateway:us-east-1::/apis/djgvrj9560/stages*",
+        "arn:aws:apigateway:us-east-1::/restapis/8k6cvhke5b/stages*",
+    ], VIA),
     allow("ecr:BatchGetImage ecr:GetDownloadUrlForLayer ecr:BatchCheckLayerAvailability", repo, VIA),
     allow("events:Put* events:DescribeRule events:List* events:TagResource sqs:CreateQueue sqs:SetQueueAttributes sqs:Get* "
           "sqs:TagQueue sqs:List* dynamodb:CreateTable dynamodb:UpdateTimeToLive dynamodb:Describe* dynamodb:ListTagsOfResource "
@@ -116,7 +120,7 @@ infra = policy(
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation",choices=["create","update"])
+    parser.add_argument("operation",choices=["create","update","stages"])
     args = parser.parse_args()
     session = boto3.Session(profile_name="daylily",region_name=REGION)
     if session.client("sts").get_caller_identity()["Account"] != ACCOUNT:
@@ -127,4 +131,5 @@ if __name__ == "__main__":
         trust = policy(dict(Effect="Allow",Principal={"AWS":IAM+":user/daylily-service-2"},Action="sts:AssumeRole"))
         print(iam.create_role(RoleName=ROLE,AssumeRolePolicyDocument=trust)["Role"]["Arn"])
     for name,doc in [("MarvainOperator",operator),("MarvainStackIdentity",identity),("MarvainStackProvisioning",infra)]:
-        iam.put_role_policy(RoleName=ROLE,PolicyName=name,PolicyDocument=doc)
+        if args.operation != "stages" or name == "MarvainStackProvisioning":
+            iam.put_role_policy(RoleName=ROLE,PolicyName=name,PolicyDocument=doc)
