@@ -721,10 +721,10 @@ def bootstrap_network_status(*, ctx: Any) -> dict[str, Any]:
 def initialize_canonical(*, profile: str, region: str, host: str, port: int, database: str,
                          secret_arn: str, builder_instance_id: str, registry_root: str,
                          cluster_identifier: str, runtime_secret_arn: str, runtime_username: str,
-                         stage: str = "schema", overwrite: bool = False, dot_tenant_id: str | None = None) -> dict[str, str]:
-    """Run the explicitly selected TapDB owner initialization stage."""
-    if stage not in {"login", "schema", "seed"}:
-        raise ConfigError("TapDB initialization stage must be login, schema or seed")
+                         stage: str = "schema", overwrite: bool = False, dot_tenant_id: str | None = None) -> dict[str, Any]:
+    """Run the selected TapDB stage using its designated login."""
+    if stage not in {"login", "schema", "seed", "research"}:
+        raise ConfigError("TapDB initialization stage must be login, schema, seed or research")
     if overwrite and stage != "seed":
         raise ConfigError("--overwrite applies only to the seed stage")
     import json
@@ -763,10 +763,12 @@ def initialize_canonical(*, profile: str, region: str, host: str, port: int, dat
 
     secrets = session.client("secretsmanager")
     try:
-        operator = json.loads(secrets.get_secret_value(SecretId=secret_arn)["SecretString"])
         runtime = json.loads(secrets.get_secret_value(SecretId=runtime_secret_arn)["SecretString"])
-        username = operator["username"]
         secret_username = runtime["username"]
+        username = None
+        if stage != "research":
+            operator = json.loads(secrets.get_secret_value(SecretId=secret_arn)["SecretString"])
+            username = operator["username"]
     except (KeyError, TypeError, ValueError) as exc:
         raise ConfigError("Aurora secrets must specify operator and runtime usernames") from exc
     if not runtime_username or secret_username != runtime_username or username == runtime_username:
@@ -787,12 +789,13 @@ def initialize_canonical(*, profile: str, region: str, host: str, port: int, dat
             "engine_type": "aurora", "host": host, "port": port, "ui_port": semantic_tapdb.tapdb_ui_port(),
             "database": database, "schema_name": "public", "user": runtime_username, "region": region,
             "aws_profile": profile, "iam_auth": "false", "secret_arn": runtime_secret_arn,
-            "operator": {"user": username, "iam_auth": False, "secret_arn": secret_arn},
             "cluster_identifier": cluster_identifier, "ssl": "verify-full", "domain_code": "V",
             "sslrootcert": str(semantic_tapdb.MARVAIN_TAPDB_CA_BUNDLE),
             "allow_global_claims": True, "additional_tenant_ids": additional_tenants,
         },
     }
+    if stage != "research":
+        config["target"]["operator"] = {"user": username, "iam_auth": False, "secret_arn": secret_arn}
     # TapDB binds the runtime login to the exact resolved config path at schema apply.
     # Use the hosted identity on the selected Linux builder, without replacing a live file.
     path = semantic_tapdb.MARVAIN_TAPDB_HOSTED_CONFIG
@@ -806,6 +809,10 @@ def initialize_canonical(*, profile: str, region: str, host: str, port: int, dat
             )
         elif stage == "schema":
             semantic_tapdb.initialize_aurora_schema(config_path=path)
+        elif stage == "research":
+            receipt = semantic_tapdb.author_research_templates(config_path=path, template_dir=root)
+            return {"status": "research_templates_installed", "database": database,
+                    "builder_instance_id": builder_instance_id, **receipt}
         else:
             semantic_tapdb.seed_aurora_templates(config_path=path, template_dir=root, overwrite=overwrite)
     except (RuntimeError, ValueError) as exc:

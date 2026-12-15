@@ -350,6 +350,7 @@ class CanonicalStage(str, Enum):
     login = "login"
     schema = "schema"
     seed = "seed"
+    research = "research"
 
 
 def deployment_initialize_canonical(
@@ -368,7 +369,7 @@ def deployment_initialize_canonical(
     stage: CanonicalStage = Option(CanonicalStage.schema, "--stage"),
     overwrite: bool = Option(False, "--overwrite/--no-overwrite", help="Replace templates during seed."),
 ) -> None:
-    """Initialize the canonical schema or seed templates through the selected TapDB operator."""
+    """Provision TapDB or install research templates on the existing MVN allocator."""
     from marvain_cli.deployment import initialize_canonical
 
     try:

@@ -348,6 +348,35 @@ def seed_aurora_templates(*, config_path: Path, template_dir: Path, overwrite: b
         seed_templates(config_path=template_dir, skip_existing=not overwrite, dry_run=dry_run)
 
 
+def author_research_templates(*, config_path: Path, template_dir: Path) -> dict[str, Any]:
+    """Install the research definitions on a provisioned MVN allocator in one runtime transaction."""
+    from daylily_tapdb.cli.db_config import get_db_config
+    from daylily_tapdb.governance import GovernanceContext
+    from daylily_tapdb.issuance import profile_from_config
+    from daylily_tapdb.templates.runtime import author_templates
+
+    cfg = get_db_config(config_path=config_path)
+    profile = profile_from_config(cfg)
+    governance = GovernanceContext.for_config(cfg, profile)
+    source = json.loads((template_dir / "MVN" / "marvain.json").read_text(encoding="utf-8"))
+    coordinates = ("category", "type", "subtype", "version")
+    by_code = {"/".join(row[k] for k in coordinates) + "/": row for row in source["templates"]}
+    # These four Marvain definitions create native generic instances. Runtime
+    # authoring requires an explicit polymorphic identity on every definition.
+    definitions = [
+        {**by_code[TEMPLATE_CODES[key]], "instance_polymorphic_identity": "generic_instance"}
+        for key in ("research_grant", "research_revision", "research_claim", "research_brief")
+    ]
+    store = DaylilyTapdbSemanticStore(
+        config_path=config_path, service="marvain-release", operation_id="install-research-templates"
+    )
+    with store.connection as connection, connection.session_scope(commit=True) as session:
+        receipt = author_templates(
+            session, {"templates": definitions}, governance=governance, issuance_profile=profile
+        )
+    return {"contract": receipt["contract"], "inserted": receipt["inserted"]}
+
+
 def tapdb_ui_port() -> int:
     from daylily_tapdb.cli import DEFAULT_UI_PORT
 

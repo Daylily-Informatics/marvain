@@ -656,8 +656,11 @@ build as ubuntu in a named tmux session on the selected builder.
 
 For the first research release, build and publish the tagged bundle before
 applying [the additive database changes](docs/research.md#deployment-and-recovery).
-Seed from that tag with `marvain deployment initialize-canonical` using the
-existing operator and runtime identities and `--stage seed --no-overwrite`.
+On a provisioned database, select `marvain deployment initialize-canonical`
+with the tagged registry and `--stage research` once. It authors the four
+research definitions as the runtime user in one transaction. TapDB rejects
+occupied coordinates and requires existing allocators. The bootstrap seed
+stage provisions allocators and cannot run against the public schema.
 Use the staged digest configuration with
 `marvain deploy --no-guided --prebuilt-template "$SAM_TEMPLATE"` under the
 Virginia operator session. Record the CloudFormation outcome before adopting
