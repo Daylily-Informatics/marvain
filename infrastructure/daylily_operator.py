@@ -80,7 +80,7 @@ identity = policy(
           "iam:DeleteRolePolicy iam:DetachRolePolicy iam:DeleteRole",roles,CFN),
     allow("iam:AttachRolePolicy",roles,{**CFN,"ArnEquals":{"iam:PolicyARN":["arn:aws:iam::aws:policy/"+p for p in (
         "AmazonSSMManagedInstanceCore","service-role/AWSLambdaBasicExecutionRole","service-role/AWSLambdaVPCAccessExecutionRole",
-        "service-role/AmazonECSTaskExecutionRolePolicy","AWSXRayDaemonWriteAccess","AWSXrayWriteOnlyAccess")]}}),
+        "service-role/AmazonECSTaskExecutionRolePolicy","service-role/AWSLambdaSQSQueueExecutionRole","AWSXrayWriteOnlyAccess")]}}),
     allow("iam:CreateInstanceProfile iam:GetInstanceProfile iam:AddRoleToInstanceProfile iam:TagInstanceProfile "
           "iam:RemoveRoleFromInstanceProfile iam:DeleteInstanceProfile", IAM+":instance-profile/marvain4-prod-*",CFN),
     allow("iam:PassRole",roles,{**CFN,"StringEquals":{"iam:PassedToService":[s+".amazonaws.com" for s in ("ec2","lambda","ecs-tasks","states")]}}),
@@ -91,13 +91,13 @@ infra = policy(
           "ec2:AuthorizeSecurityGroupIngress ec2:AuthorizeSecurityGroupEgress ec2:CreateTags ec2:ImportKeyPair ec2:RunInstances "
           "ec2:CreateVpcEndpoint ec2:AllocateAddress ec2:CreateNatGateway ec2:CreateVpcPeeringConnection ec2:AcceptVpcPeeringConnection "
           "ec2:RevokeSecurityGroupEgress ec2:AssociateAddress ec2:CreateNetworkInterface ec2:CreateNetworkInterfacePermission ec2:AssociateDhcpOptions "
-          "ec2:CreateKeyPair ec2:ModifyVpcEndpoint ec2:Describe* ec2:DescribeTags", "*",VIA),
+          "ec2:CreateKeyPair ec2:ModifyVpcEndpoint ec2:Describe*", "*",VIA),
     allow("s3:*Bucket* s3:PutEncryptionConfiguration s3:GetEncryptionConfiguration s3:GetLifecycleConfiguration s3:PutLifecycleConfiguration",bucket,CFN),
     allow("ecr:CreateRepository ecr:DescribeRepositories ecr:TagResource ecr:GetRepositoryPolicy ecr:SetRepositoryPolicy "
           "ecr:ListTagsForResource ecr:GetLifecyclePolicy ecr:PutImageTagMutability",repo,VIA),
     allow("rds:CreateDB* rds:ModifyDB* rds:AddTagsToResource rds:ListTagsForResource",
           [arn("rds",s+":marvain4-prod-*") for s in ("cluster","db","subgrp")]+[arn("rds","*:default*")],VIA),
-    allow("lambda:Create* lambda:Get* lambda:List* lambda:AddPermission lambda:PublishLayerVersion lambda:PublishVersion "
+    allow("lambda:Create* lambda:Get* lambda:PublishLayerVersion lambda:List* lambda:AddPermission lambda:PublishVersion "
           "lambda:TagResource lambda:Update* lambda:RemovePermission lambda:DeleteEventSourceMapping "
           "apigateway:GET apigateway:POST apigateway:PUT apigateway:PATCH cognito-idp:Create* cognito-idp:Describe* "
           "cognito-idp:Get* cognito-idp:List* cognito-idp:TagResource cognito-idp:UpdateUserPoolClient "
@@ -105,6 +105,7 @@ infra = policy(
           "cloudwatch:PutDashboard cloudwatch:PutMetricAlarm cloudwatch:DescribeAlarms cloudwatch:GetDashboard cloudwatch:ListTagsForResource "
           "cloudwatch:TagResource logs:CreateLogGroup logs:DescribeLogGroups logs:PutRetentionPolicy logs:TagResource logs:ListTags* "
           "secretsmanager:ListSecretVersionIds", "*",VIA),
+    allow("ecr:BatchGetImage ecr:GetDownloadUrlForLayer ecr:BatchCheckLayerAvailability", repo, VIA),
     allow("events:Put* events:DescribeRule events:List* events:TagResource sqs:CreateQueue sqs:SetQueueAttributes sqs:Get* "
           "sqs:TagQueue sqs:List* dynamodb:CreateTable dynamodb:UpdateTimeToLive dynamodb:Describe* dynamodb:ListTagsOfResource "
           "dynamodb:TagResource states:CreateStateMachine states:DescribeStateMachine states:TagResource states:ListTagsForResource "
@@ -113,12 +114,17 @@ infra = policy(
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("operation",choices=["create","update"])
+    args = parser.parse_args()
     session = boto3.Session(profile_name="daylily",region_name=REGION)
     if session.client("sts").get_caller_identity()["Account"] != ACCOUNT:
         raise SystemExit("Wrong AWS account")
     iam = session.client("iam")
-    iam.create_policy(PolicyName=PREFIX+"-lambda-boundary",PolicyDocument=runtime)
-    trust = policy(dict(Effect="Allow",Principal={"AWS":IAM+":user/daylily-service-2"},Action="sts:AssumeRole"))
-    print(iam.create_role(RoleName=ROLE,AssumeRolePolicyDocument=trust)["Role"]["Arn"])
+    if args.operation == "create":
+        iam.create_policy(PolicyName=PREFIX+"-lambda-boundary",PolicyDocument=runtime)
+        trust = policy(dict(Effect="Allow",Principal={"AWS":IAM+":user/daylily-service-2"},Action="sts:AssumeRole"))
+        print(iam.create_role(RoleName=ROLE,AssumeRolePolicyDocument=trust)["Role"]["Arn"])
     for name,doc in [("MarvainOperator",operator),("MarvainStackIdentity",identity),("MarvainStackProvisioning",infra)]:
         iam.put_role_policy(RoleName=ROLE,PolicyName=name,PolicyDocument=doc)
