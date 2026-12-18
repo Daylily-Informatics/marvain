@@ -199,6 +199,7 @@ class TestAgentWorkerDisconnect(unittest.TestCase):
             def __init__(self, room):
                 self.room = room
                 self.connect = mock.AsyncMock()
+                self.add_shutdown_callback = mock.Mock()
                 # Worker extracts space_id from ctx.job.metadata
                 self.job = mock.Mock()
                 self.job.metadata = json.dumps(
@@ -328,6 +329,7 @@ class TestAgentWorkerDisconnect(unittest.TestCase):
             def __init__(self, room):
                 self.room = room
                 self.connect = mock.AsyncMock()
+                self.add_shutdown_callback = mock.Mock()
                 # Worker extracts space_id from ctx.job.metadata
                 self.job = mock.Mock()
                 self.job.metadata = json.dumps(

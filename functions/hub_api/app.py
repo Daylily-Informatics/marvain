@@ -84,6 +84,7 @@ from fastapi import Depends, File, Form, Header, HTTPException, Request, UploadF
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from guest_routes import build_guest_router, host_invitations
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
@@ -6141,6 +6142,11 @@ def _authorize_browser_capture(
         raise HTTPException(403, "Active recording consent is required for this space")
 
 
+app.include_router(build_guest_router(
+    session_for_user=_live_session_for_user, authorize_capture=_authorize_browser_capture,
+))
+
+
 @app.post("/api/live-session/{session_id}/chat", name="api_live_session_chat")
 def api_live_session_chat(request: Request, session_id: str, body: LiveSessionChatIn) -> dict[str, Any]:
     user = _gui_get_user(request)
@@ -6201,7 +6207,7 @@ def api_live_session_chat(request: Request, session_id: str, body: LiveSessionCh
 
 
 @app.get("/api/live-session/{session_id}/events", name="api_live_session_events")
-def api_live_session_events(request: Request, session_id: str) -> dict[str, Any]:
+def api_live_session_events(request: Request, session_id: str, include_guests: bool = False) -> dict[str, Any]:
     user = _gui_get_user(request)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -6219,7 +6225,10 @@ def api_live_session_events(request: Request, session_id: str) -> dict[str, Any]
         """,
         {"session_id": session["session_id"]},
     )
-    return {"session": session, "events": [_live_session_event_row(dict(row)) for row in rows]}
+    result = {"session": session, "events": [_live_session_event_row(dict(row)) for row in rows]}
+    if include_guests:
+        result["invitations"] = host_invitations(db, session, _authorize_browser_capture)
+    return result
 
 
 @app.post("/api/live-session/smoke", name="api_live_session_smoke")

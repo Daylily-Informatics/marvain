@@ -227,6 +227,7 @@ __marimo__/
 # Marvain PID files
 .marvain-*.pid
 # TLS material
+marvain-guest-*.json
 certs/
 tls/
 ssl/

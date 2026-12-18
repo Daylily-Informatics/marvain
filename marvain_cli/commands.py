@@ -205,6 +205,16 @@ def deployment_launch_builder(
         raise ClickException(str(exc)) from exc
 
 
+def deployment_live_occupancy() -> None:
+    """Report current LiveKit occupancy before changing a live responder."""
+    from marvain_cli.deployment import live_occupancy
+
+    try:
+        _json(live_occupancy(ctx=_load()))
+    except (ConfigError, OSError) as exc:
+        raise ClickException(str(exc)) from exc
+
+
 def deployment_room_dispatches(room: str = Option(..., "--room", help="Exact LiveKit room from Live Session.")) -> None:
     """Read the LiveKit job and assigned worker for a single room."""
     from marvain_cli.deployment import room_dispatches
@@ -1755,6 +1765,15 @@ def recognition_logs_cmd(
     _exit(subprocess.call(command))
 
 
+def guest_serve_cmd(credentials: Path = Option(..., "--credentials", help="Absolute path to a private guest login.")) -> None:
+    """Run the invited AI's foreground MCP connector over stdio."""
+    import asyncio
+
+    from marvain_cli.guest import serve
+
+    asyncio.run(serve(credentials))
+
+
 def register(registry: CommandRegistry, spec: CliSpec) -> None:
     from marvain_cli.research import register_research
 
@@ -1773,6 +1792,7 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("builder-status", deployment_builder_status, required_policy(supports_json=True)),
             ("worker-logs", deployment_worker_logs, required_policy(supports_json=True)),
             ("room-dispatches", deployment_room_dispatches, required_policy(supports_json=True)),
+            ("live-occupancy", deployment_live_occupancy, required_policy(supports_json=True)),
             ("start-builder", deployment_start_builder, required_policy(mutates_state=True, supports_json=True)),
             ("stop-builder", deployment_stop_builder, required_policy(mutates_state=True, supports_json=True)),
             ("builder-ssh-transport", deployment_builder_ssh_transport, required_policy()),
@@ -1919,6 +1939,12 @@ def register(registry: CommandRegistry, spec: CliSpec) -> None:
             ("v1-dev", smoke_v1_dev_cmd, required_policy(mutates_state=True, supports_json=True, prereq_tags={MARVAIN_AWS_TAG})),
             ("gui-guide", smoke_gui_guide_cmd, required_policy(supports_json=True)),
         ],
+    )
+    register_group_commands(
+        registry,
+        "guest",
+        "Invited AI connection for Live Session.",
+        [("serve", guest_serve_cmd, required_policy(mutates_state=True, long_running=True))],
     )
     from marvain_cli.dot import serve_cmd as dot_serve_cmd
 

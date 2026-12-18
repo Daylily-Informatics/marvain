@@ -16,6 +16,7 @@ import sys
 import unittest
 from pathlib import Path
 from unittest import mock
+from uuid import uuid4
 
 
 def _load_hub_api_app_module():
@@ -110,6 +111,25 @@ class TestAgentTokenAuth(unittest.TestCase):
         self.assertEqual(body["name"], "my-token")
         self.assertEqual(body["scopes"], ["read_memories", "read_events"])
 
+    def test_guest_login_requires_single_space_scope_target_and_expiration(self) -> None:
+        self.mod.check_agent_permission = mock.Mock(return_value=True)
+        self.mod.create_agent_token = mock.Mock()
+        host = str(uuid4())
+        base = {
+            "name": "guest", "target_agent_id": str(uuid4()), "scopes": ["live_guest"],
+            "allowed_spaces": [str(uuid4())], "expires_at": "2099-01-01T00:00:00Z",
+        }
+        for change in (
+            {"scopes": ["live_guest", "read_memories"]}, {"target_agent_id": host},
+            {"allowed_spaces": []}, {"allowed_spaces": ["a", "b"]},
+            {"expires_at": None}, {"expires_at": "2000-01-01T00:00:00Z"},
+        ):
+            with self.subTest(change=change):
+                result = self.client.post(f"/v1/agents/{host}/tokens", headers={"Authorization": "Bearer test-token"},
+                                          json={**base, **change})
+                self.assertEqual(result.status_code, 400)
+        self.mod.create_agent_token.assert_not_called()
+
     def test_list_agent_tokens(self) -> None:
         """List tokens for an agent."""
         self.mod.check_agent_permission = mock.Mock(return_value=True)
@@ -146,10 +166,13 @@ class TestAgentTokenAuth(unittest.TestCase):
         self.mod.check_agent_permission = mock.Mock(return_value=True)
         self.mod.revoke_agent_token = mock.Mock(return_value=True)
 
+        token_id = str(uuid4())
+        self.mock_db.query.return_value = []
         r = self.client.delete(
-            "/v1/agents/agent-1/tokens/token-123",
+            f"/v1/agents/agent-1/tokens/{token_id}",
             headers={"Authorization": "Bearer test-token"},
         )
+        self.mod.revoke_agent_token.assert_called_once_with(self.mock_db, issuer_agent_id="agent-1", token_id=token_id)
 
         self.assertEqual(r.status_code, 200)
         body = r.json()
@@ -198,7 +221,7 @@ class TestAgentDelegation(unittest.TestCase):
 
         r = self.client.get(
             "/v1/delegate/memories?space_id=s1",
-            headers={"Authorization": "Bearer agent-token"},
+            headers={"Authorization": "Bearer agent-token", "X-Target-Agent-Id": "agent-2"},
         )
 
         self.assertEqual(r.status_code, 403)
@@ -230,7 +253,7 @@ class TestAgentDelegation(unittest.TestCase):
 
         r = self.client.get(
             "/v1/delegate/memories?space_id=s1",
-            headers={"Authorization": "Bearer agent-token"},
+            headers={"Authorization": "Bearer agent-token", "X-Target-Agent-Id": "agent-2"},
         )
 
         self.assertEqual(r.status_code, 200)
@@ -252,7 +275,7 @@ class TestAgentDelegation(unittest.TestCase):
 
         r = self.client.get(
             "/v1/delegate/events?space_id=space-forbidden",
-            headers={"Authorization": "Bearer agent-token"},
+            headers={"Authorization": "Bearer agent-token", "X-Target-Agent-Id": "agent-2"},
         )
 
         self.assertEqual(r.status_code, 403)
@@ -273,7 +296,7 @@ class TestAgentDelegation(unittest.TestCase):
 
         r = self.client.post(
             "/v1/delegate/events",
-            headers={"Authorization": "Bearer agent-token"},
+            headers={"Authorization": "Bearer agent-token", "X-Target-Agent-Id": "agent-2"},
             json={"space_id": "s1", "type": "test_event", "payload": {"key": "value"}},
         )
 
@@ -298,7 +321,7 @@ class TestAgentDelegation(unittest.TestCase):
 
         response = self.client.post(
             "/v1/delegate/memories",
-            headers={"Authorization": "Bearer agent-token"},
+            headers={"Authorization": "Bearer agent-token", "X-Target-Agent-Id": "agent-2"},
             json={"space_id": "s1", "content": "attempted direct memory"},
         )
 

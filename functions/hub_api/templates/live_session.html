@@ -101,6 +101,40 @@
   </div>
 </div>
 
+<div class="card mb-lg" id="guest-card">
+  <div class="card-header">
+    <h3 class="card-title"><i class="fas fa-user-plus"></i> Guest AIs</h3>
+    <button class="btn btn-outline" id="guest-refresh" disabled>Choose guest</button>
+  </div>
+  <p class="text-muted" id="guest-status" role="status">Join a session to invite a guest. Nothing is shared by default.</p>
+  <div id="guest-roster" aria-live="polite"></div>
+  <div id="guest-chooser" hidden>
+    <div class="d-flex align-center flex-wrap gap-md mb-md">
+      <div><label for="guest-login">Registered login</label><select id="guest-login"></select></div>
+      <label><input type="checkbox" id="guest-speak"> Speak here</label>
+      <div><label for="guest-voice">Voice</label><select id="guest-voice" disabled></select></div>
+      <label><input type="checkbox" id="guest-hear"> Hear microphone</label>
+      <label><input type="checkbox" id="guest-see"> See camera</label>
+      <button class="btn btn-primary" id="guest-invite">Invite</button>
+    </div>
+    <p class="text-muted">Share only with everyone’s permission. Guests can receive and retain anything you share.
+      Turning off or changing a shared device ends that invitation. Reinvite to change permissions.
+      Guest statements are attributed in this session. Speech uses paid LiveKit Inference.</p>
+    <details>
+      <summary>Register a guest login for this space</summary>
+      <p>Choose an AI identity you manage. Download its private login once, then give it only to that AI’s connector.
+        This creates a login. You still choose when to invite the AI and what to share.</p>
+      <div class="d-flex align-center flex-wrap gap-md mb-md">
+        <div><label for="guest-actor">AI identity</label><select id="guest-actor"></select></div>
+        <div><label for="guest-name">New AI name</label><input id="guest-name" maxlength="60" disabled></div>
+        <div><label for="guest-expiry">Login expires (local time)</label><input type="datetime-local" id="guest-expiry"></div>
+        <button class="btn btn-outline" id="guest-register">Download private login</button>
+      </div>
+      <button class="btn btn-outline" id="guest-revoke">Revoke selected login</button>
+    </details>
+  </div>
+</div>
+
 <div class="card mb-lg">
   <div class="card-header"><h3 class="card-title">Saved moments</h3>
     <a id="moment-settings-link" class="btn btn-outline" href="{{ url_for('gui_saved_moments') }}" target="_blank" rel="noopener">Mode, grant & gallery</a></div>
@@ -164,9 +198,235 @@ function momentScope() {
 async function momentApi(path, options={}) {
   const response = await fetch(Marvain.path(path), options);
   const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Saved moment request failed: ' + response.status);
+  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Marvain request failed: ' + response.status);
   return result;
 }
+
+// Each guest has a separate room, with no host data channel or shared history.
+const guestRooms = new Map();
+const guestEl = key => document.getElementById('guest-' + key);
+const guestPath = sid => '/v1/sessions/' + encodeURIComponent(sid) + '/guests';
+const guestPost = (path, body) => momentApi(path, {
+  method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body), keepalive: true
+});
+function guestAction(key, action) {
+  const button = guestEl(key);
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await action(); }
+    catch (error) { appendError(error.message); guestEl('status').textContent = error.message; }
+    finally { button.disabled = key === 'refresh' && !activeSession; }
+  });
+}
+function guestReset() {
+  for (const key of ['speak', 'hear', 'see']) guestEl(key).checked = false;
+  guestEl('voice').disabled = true;
+  guestEl('voice').value = '';
+}
+function guestNameToggle() { guestEl('name').disabled = guestEl('actor').value !== 'new'; }
+guestEl('actor').addEventListener('change', guestNameToggle);
+guestEl('login').addEventListener('change', guestReset);
+guestEl('speak').addEventListener('change', () => {
+  guestEl('voice').disabled = !guestEl('speak').checked;
+  if (guestEl('voice').disabled) guestEl('voice').value = '';
+});
+
+async function chooseGuest() {
+  const sid = activeSession;
+  if (!sid) throw new Error('Join a session first.');
+  const [roster, actors] = await Promise.all([momentApi(guestPath(sid)), momentApi('/v1/agents')]);
+  if (activeSession !== sid) return;
+  const choices = roster.registrations.map(row =>
+    new Option(row.name + ' · ' + row.login + ' · ' + row.token_id.slice(0, 8), row.token_id));
+  guestEl('login').replaceChildren(new Option('Select an AI', ''), ...choices);
+  guestEl('voice').replaceChildren(new Option('Choose a voice', ''), ...roster.voices.map(v => new Option(v, v)));
+  const mine = actors.agents.filter(a => ['admin','owner'].includes(a.role) && !a.disabled && a.agent_id !== liveMomentScope.agent_id);
+  guestEl('actor').replaceChildren(new Option('Select an AI', ''), new Option('Create new AI', 'new'),
+    ...mine.map(a => new Option(a.name + ' · ' + a.agent_id.slice(0,8), a.agent_id)));
+  guestReset();
+  guestNameToggle();
+  guestEl('chooser').hidden = false;
+  guestEl('status').textContent = choices.length ? 'Choose a guest and permissions for this session.' :
+    'No eligible logins yet. Register below once the responder is ready.';
+  for (const invitation of roster.invitations) {
+    if (!guestRooms.has(invitation.invitation_id)) {
+      guestRooms.set(invitation.invitation_id, {sid, invitation, tracks:[], remote:true});
+    }
+  }
+  renderGuests();
+}
+guestAction('refresh', chooseGuest);
+
+guestAction('register', async () => {
+  const sid = activeSession;
+  if (!sid || !liveMomentScope) throw new Error('Join a session first.');
+  const scope = {...liveMomentScope};
+  const expires = new Date(guestEl('expiry').value);
+  if (!(expires > new Date())) throw new Error('Choose a future expiration time.');
+  const name = guestEl('name').value.trim();
+  let target = guestEl('actor').value;
+  if (!target || (target === 'new' && !name)) throw new Error('Choose an identity or name a new guest.');
+  if (location.protocol !== 'https:') throw new Error('Guest login downloads require HTTPS.');
+  if (target === 'new') {
+    const actor = await guestPost('/v1/agents', {name, relationship_label:'Guest AI'});
+    target = actor.agent_id;
+    if (sid !== activeSession) throw new Error('Identity created. Rejoin before issuing a login.');
+    guestEl('actor').add(new Option(actor.name, target));
+    guestEl('actor').value = target;
+    guestNameToggle();
+  }
+  const login = await guestPost('/v1/agents/' + scope.agent_id + '/tokens', {
+    target_agent_id:target, name:'Guest AI', scopes:['live_guest'], allowed_spaces:[scope.space_id],
+    expires_at:expires.toISOString()
+  });
+  const credentials = {hub:location.origin + Marvain.path('/').slice(0, -1), target_agent_id:target, token:login.token};
+  const url = URL.createObjectURL(new Blob([JSON.stringify(credentials)], {type:'application/json'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'marvain-guest-' + login.token_id + '.json';
+  link.click();
+  URL.revokeObjectURL(url);
+  if (sid !== activeSession) return;
+  guestEl('name').value = '';
+  guestEl('expiry').value = '';
+  await chooseGuest();
+  guestEl('login').value = login.token_id;
+  guestEl('status').textContent = 'Login issued. Protect the downloaded file and connect the guest before inviting it.';
+});
+
+guestAction('revoke', async () => {
+  const tid = guestEl('login').value;
+  if (!tid || !activeSession) throw new Error('Select the login to revoke.');
+  for (const g of [...guestRooms.values()]) if (g.tokenId === tid) stopGuest(g);
+  await momentApi('/v1/agents/' + liveMomentScope.agent_id + '/tokens/' + tid, {method:'DELETE'});
+  await chooseGuest();
+});
+
+function renderGuests() {
+  const rows = [];
+  for (const g of guestRooms.values()) {
+    const invite = g.invitation;
+    const row = document.createElement('div');
+    row.className = 'd-flex align-center flex-wrap gap-md mb-md';
+    const state = document.createElement('span');
+    const grants = [invite.speak && 'voice ' + invite.voice, invite.hear && 'microphone', invite.see && 'camera'].filter(Boolean);
+    state.textContent = invite.name + ' · ' + (g.stopping ? 'Sharing stopped' : g.remote ? 'Other connection' :
+      g.connected ? 'Connected' : 'Invited') + ' · ' + grants.join(' + ');
+    state.className = 'badge badge-' + (g.connected ? 'success' : 'info');
+    const button = document.createElement('button');
+    button.className = 'btn btn-outline';
+    button.textContent = g.stopping ? 'Retry removal' : 'Remove';
+    button.onclick = () => stopGuest(g);
+    row.append(state, button);
+    rows.push(row);
+  }
+  guestEl('roster').replaceChildren(...rows);
+}
+
+function stopGuest(g, notify=true) {
+  const iid = g.invitation.invitation_id;
+  if (guestRooms.get(iid) !== g || g.removing) return;
+  g.removing = g.stopping = true;
+  clearTimeout(g.expiry);
+  g.listeners?.abort();
+  g.connected = false;
+  for (const track of g.tracks) track.stop();
+  for (const audio of document.querySelectorAll('audio[data-guest]')) {
+    if (audio.dataset.guest === iid) { audio.muted = true; audio.pause(); }
+  }
+  if (g.side) g.side.disconnect().catch(e => appendError(e.message));
+  renderGuests();
+  const finish = () => {
+    if (guestRooms.get(iid) === g) guestRooms.delete(iid);
+    renderGuests();
+  };
+  if (!notify) return finish();
+  guestPost(guestPath(g.sid) + '/' + iid + '/remove', {}).then(finish).catch(e => {
+    g.removing = false;
+    if (g.sid !== activeSession) finish();
+    appendError('Stopped local sharing. ' + e.message);
+    renderGuests();
+  });
+}
+
+function stopGuests(media) {
+  for (const g of [...guestRooms.values()]) {
+    if (!media || g.invitation[media]) stopGuest(g);
+  }
+}
+function closeGuestPanel() {
+  stopGuests();
+  guestRooms.clear();
+  renderGuests();
+  guestReset();
+  guestEl('chooser').hidden = true;
+  guestEl('refresh').disabled = true;
+  guestEl('status').textContent = 'Join a session to invite a guest. Nothing is shared by default.';
+}
+window.addEventListener('pagehide', closeGuestPanel);
+
+guestAction('invite', async () => {
+  const sid = activeSession, tid = guestEl('login').value;
+  if (!sid || !room || !tid) throw new Error('Join and select a guest login.');
+  const lk = livekitClient();
+  const grants = {speak:guestEl('speak').checked, hear:guestEl('hear').checked, see:guestEl('see').checked};
+  const voice = grants.speak ? guestEl('voice').value : null;
+  if (!(grants.speak || grants.hear || grants.see)) throw new Error('Choose at least one permission.');
+  if (grants.speak && !voice) throw new Error('Choose a voice.');
+  const mic = grants.hear && localAudioTrack?.mediaStreamTrack;
+  const camera = grants.see && localVideoTrack?.mediaStreamTrack;
+  const valid = () => sid === activeSession && room?.state === 'connected' &&
+    (!grants.hear || (mic?.readyState === 'live' && mic.enabled && !mic.muted && mic === localAudioTrack?.mediaStreamTrack)) &&
+    (!grants.see || (camera?.readyState === 'live' && camera.enabled && !camera.muted && camera === localVideoTrack?.mediaStreamTrack));
+  if (!valid()) throw new Error('Enable each selected device in Live Media before inviting the guest.');
+  const {invitation, media} = await guestPost(guestPath(sid), {...grants, voice, token_id:tid, request_id:crypto.randomUUID()});
+  const iid = invitation.invitation_id;
+  if (!valid()) {
+    await guestPost(guestPath(sid) + '/' + iid + '/remove', {});
+    throw new Error('Session or shared device changed while inviting.');
+  }
+  const side = new lk.Room({adaptiveStream:false, dynacast:false});
+  const g = {sid, invitation, side, tokenId:tid, tracks:[], connected:false, listeners:new AbortController()};
+  guestRooms.set(iid, g);
+  const stop = () => stopGuest(g);
+  try {
+    // Expiring a join JWT alone does not stop an established media connection.
+    const expire = () => {
+      const ms = Date.parse(invitation.expires_at) - Date.now();
+      if (!(ms > 0)) return stop();
+      g.expiry = setTimeout(expire, Math.min(ms, 2147483647));
+    };
+    expire();
+    if (g.stopping) throw new Error('Login expired.');
+    side.on(lk.RoomEvent.ParticipantConnected, participant => {
+      if (participant.identity === media.guest_identity) { g.connected = true; renderGuests(); }
+    });
+    side.on(lk.RoomEvent.ParticipantDisconnected, stop);
+    side.on(lk.RoomEvent.Disconnected, stop);
+    side.on(lk.RoomEvent.Reconnecting, stop);
+    renderGuests();
+    await side.connect(media.url, media.token, {autoSubscribe:false});
+    g.connected = side.remoteParticipants.has(media.guest_identity);
+    if (!valid() || g.stopping) {
+      await side.disconnect();
+      throw new Error('Guest invitation ended during connection.');
+    }
+    for (const [original, source] of [[mic, lk.Track.Source.Microphone], [camera, lk.Track.Source.Camera]]) {
+      if (!original) continue;
+      if (!valid() || g.stopping) throw new Error('Shared device changed.');
+      original.addEventListener('ended', stop, {once:true, signal:g.listeners.signal});
+      original.addEventListener('mute', stop, {once:true, signal:g.listeners.signal});
+      const clone = original.clone();
+      g.tracks.push(clone);
+      await side.localParticipant.publishTrack(clone, {source});
+    }
+    guestReset();
+    renderGuests();
+  } catch (e) {
+    stop();
+    throw e;
+  }
+});
 
 async function momentMode() {
   const scope = momentScope();
@@ -451,8 +711,11 @@ function remoteTrackId(track) {
   return 'remote-track-' + String(track.sid || track.mediaStreamTrack && track.mediaStreamTrack.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '-');
 }
 
-function attachRemoteTrack(track, participant) {
+function attachRemoteTrack(track, publication, participant) {
   if (!track) return;
+  const guestId = publication.trackName.startsWith('guest:') ? publication.trackName.slice(6) : null;
+  const guest = guestRooms.get(guestId);
+  if (guestId && (!guest?.invitation.speak || guest.stopping || !guest.connected)) return;
   const remoteMedia = document.getElementById('remote-media');
   if (!remoteMedia) return;
   const existing = document.getElementById(remoteTrackId(track));
@@ -474,15 +737,20 @@ function attachRemoteTrack(track, participant) {
   if (!el) return;
   el.id = remoteTrackId(track);
   el.setAttribute('data-participant', participant ? participant.identity : 'remote');
+  if (guestId) {
+    el.dataset.guest = guestId;
+    setBadgeText('speaker-state', guest.invitation.name + ' speaking', 'success');
+  }
   track.attach(el);
   remoteMedia.appendChild(el);
-  recordTrack(track, 'remote:' + (participant ? participant.identity : 'unknown'));
+  recordTrack(track, guestId ? 'guest:' + guestId : 'remote:' + (participant ? participant.identity : 'unknown'));
   setBadgeText('worker-live-state', 'Session media connected', 'success');
   appendLog('lifecycle-log', 'Attached ' + track.kind + ' from ' + (participant ? participant.identity : 'remote'));
 }
 
 function detachRemoteTrack(track) {
   const el = track ? document.getElementById(remoteTrackId(track)) : null;
+  if (el?.dataset.guest) setBadgeText('speaker-state', 'Guest finished', 'outline');
   if (el) el.remove();
   if (!document.querySelector('#remote-media audio')) {
     setBadgeText('speaker-state', 'No remote audio', 'outline');
@@ -505,7 +773,7 @@ function wireExistingRemoteTracks() {
   room.remoteParticipants.forEach(participant => {
     const publications = participant.trackPublications || participant.tracks || new Map();
     publications.forEach(pub => {
-      if (pub && pub.track && pub.isSubscribed !== false) attachRemoteTrack(pub.track, participant);
+      if (pub && pub.track && pub.isSubscribed !== false) attachRemoteTrack(pub.track, pub, participant);
     });
   });
 }
@@ -525,6 +793,7 @@ async function publishMicrophone() {
 }
 
 function stopMicrophone() {
+  stopGuests("hear");
   if (localAudioTrack) {
     try { room && room.localParticipant && room.localParticipant.unpublishTrack(localAudioTrack); } catch (e) {}
     try { localAudioTrack.stop(); } catch (e) {}
@@ -537,6 +806,7 @@ function stopMicrophone() {
 
 async function changeMicrophone(deviceId) {
   if (!room || !localAudioTrack) return;
+  stopGuests('hear');
   await room.switchActiveDevice('audioinput', deviceId || 'default');
   appendLog('lifecycle-log', 'Microphone switched to ' + (deviceId || 'default'));
 }
@@ -545,6 +815,7 @@ async function changeCamera(deviceId) {
   if (!room || !localVideoTrack) return;
   if (cancelMomentClip) cancelMomentClip();
   setVisualState('Switching camera', 'info');
+  stopGuests('see');
   await room.switchActiveDevice('videoinput', deviceId || 'default');
   appendLog('lifecycle-log', 'Camera switched to ' + (deviceId || 'default'));
   await publishCurrentVisualObservation();
@@ -711,7 +982,9 @@ async function joinLiveSession() {
     appendLog('lifecycle-log', 'Fresh dog comparison: ' + (labels.join('; ') || 'no dog detected'));
     return JSON.stringify({ok:true, ...result});
   });
+  room.on(lk.RoomEvent.Reconnecting, () => { if (cameraRoom === room) stopGuests(); });
   room.on(lk.RoomEvent.Disconnected, function(reason) {
+    if (cameraRoom === room) closeGuestPanel();
     if (cancelMomentClip) cancelMomentClip();
     appendLog('lifecycle-log', 'LiveKit disconnected' + (reason ? ': ' + reason : ''));
   });
@@ -723,16 +996,19 @@ async function joinLiveSession() {
     removeParticipantMedia(participant);
   });
   room.on(lk.RoomEvent.TrackSubscribed, function(track, pub, participant) {
-    attachRemoteTrack(track, participant);
+    attachRemoteTrack(track, pub, participant);
   });
   room.on(lk.RoomEvent.TrackUnsubscribed, function(track) {
     detachRemoteTrack(track);
   });
   room.on(lk.RoomEvent.ActiveSpeakersChanged, function(speakers) {
     const hasRemoteSpeaker = speakers.some(participant => participant !== room.localParticipant);
-    if (hasRemoteSpeaker) setBadgeText('speaker-state', 'Agent speaking', 'success');
+    if (hasRemoteSpeaker && !document.querySelector('audio[data-guest]')) {
+      setBadgeText('speaker-state', 'Agent speaking', 'success');
+    }
   });
-	  room.on(lk.RoomEvent.DataReceived, function(payload, participant) {
+	  room.on(lk.RoomEvent.DataReceived, function(payload, participant, kind, topic) {
+        if (topic === 'marvain.guest') return;
 	    let text = '';
 	    try {
 	      text = new TextDecoder().decode(payload);
@@ -750,6 +1026,8 @@ async function joinLiveSession() {
   setBadgeText('worker-live-state', 'Waiting for responder', 'info');
   await room.connect(data.url, data.token);
   appendLog('lifecycle-log', 'Joined LiveKit room ' + data.room);
+  guestEl('refresh').disabled = false;
+  guestEl('status').textContent = 'Choose a guest once the responder is ready. Each permission starts off.';
   wireExistingRemoteTracks();
   if (startWithMicrophone) await publishMicrophone();
   else stopMicrophone();
@@ -762,6 +1040,7 @@ async function joinLiveSession() {
 	}
 
 async function leaveLiveSession() {
+  closeGuestPanel();
   if (cancelMomentClip) cancelMomentClip();
   document.getElementById('btn-leave').disabled = true;
   const finalRecordings = stopRecorders();
@@ -936,6 +1215,7 @@ async function enableCamera() {
 }
 
 function stopCamera() {
+  stopGuests("see");
   if (cancelMomentClip) cancelMomentClip();
   if (pendingVisualAck) {
     window.clearTimeout(pendingVisualAck.timer);
@@ -956,6 +1236,8 @@ function stopCamera() {
 
 function eventText(event) {
   const payload = event.payload || {};
+  if (event.type === 'guest.speech') return payload.name + ' (guest AI, submitted): ' + payload.text;
+  if (event.type?.startsWith('guest.')) return payload.name + ' · ' + event.type;
   if (event.type === 'chat.message') return 'chat: ' + (payload.text || '');
   if (event.type === 'transcript_chunk') return 'transcript: ' + (payload.text || payload.transcript || '');
   if (String(event.type || '').includes('error')) return event.type + ': ' + (payload.message || payload.error || '');
@@ -976,7 +1258,7 @@ function renderSessionEvent(event) {
     setBadgeText('worker-live-state', 'Responder failed — leave and rejoin', 'danger');
     appendError('Session failed: ' + payload.reason);
   }
-  const target = String(event.type || '').includes('chat') || String(event.type || '').includes('transcript')
+  const target = event.type === 'guest.speech' || String(event.type || '').includes('chat') || String(event.type || '').includes('transcript')
     ? 'transcript-log'
     : 'lifecycle-log';
   const kind = String(event.type || '').includes('error') ? 'error' : 'info';
@@ -986,13 +1268,19 @@ function renderSessionEvent(event) {
 async function refreshEvents() {
   if (!activeSession) return;
   const requestedSession = activeSession;
-  const resp = await fetch(Marvain.path('/api/live-session/' + encodeURIComponent(activeSession) + '/events'));
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error(err.detail || 'Failed to fetch session events');
+  const sharing = [...guestRooms.values()].filter(g => !g.stopping);
+  let data;
+  try {
+    data = await momentApi('/api/live-session/' + encodeURIComponent(requestedSession) + '/events' +
+      (sharing.length ? '?include_guests=true' : ''), {cache:'no-store'});
+    if (requestedSession !== activeSession) return;
+    for (const guest of sharing) {
+      if (!data.invitations.some(item => item.invitation_id === guest.invitation.invitation_id)) stopGuest(guest);
+    }
+  } catch (e) {
+    for (const guest of sharing) stopGuest(guest);
+    throw e;
   }
-  const data = await resp.json();
-  if (requestedSession !== activeSession) return;
   (data.events || []).forEach(renderSessionEvent);
 }
 

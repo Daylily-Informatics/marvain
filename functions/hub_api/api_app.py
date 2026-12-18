@@ -2700,6 +2700,8 @@ def admin_set_privacy(space_id: str, body: SetPrivacyIn) -> dict[str, Any]:
 @api_app.post("/v1/events", response_model=IngestEventOut)
 def ingest_event(body: IngestEventIn, device: AuthenticatedDevice = Depends(get_device)) -> IngestEventOut:
     require_scope(device, "events:write")
+    if body.type.startswith("guest."):
+        raise HTTPException(403, "Guest events require a session invitation")
     space_agent_id = _resolve_space_agent_for_device(
         device=device,
         space_id=body.space_id,
@@ -5631,6 +5633,26 @@ def create_agent_token_endpoint(
     """
     _require_agent_role(user=user, agent_id=agent_id, required_role="admin")
 
+    if "live_guest" in body.scopes:
+        if body.scopes != ["live_guest"] or len(body.allowed_spaces) != 1 or body.target_agent_id == agent_id:
+            raise HTTPException(400, "Guest logins require a distinct agent and exactly one space and scope")
+        try:
+            target, host = uuid.UUID(body.target_agent_id), uuid.UUID(agent_id)
+            space = uuid.UUID(body.allowed_spaces[0])
+        except ValueError as exc:
+            raise HTTPException(400, "Guest logins require valid agent and space IDs") from exc
+        if target == host:
+            raise HTTPException(400, "Choose a different guest identity")
+        body.target_agent_id = str(target)
+        body.allowed_spaces = [str(space)]
+        try:
+            expires = datetime.fromisoformat(body.expires_at or "")
+        except ValueError as exc:
+            raise HTTPException(400, "Supply a guest expiration timestamp with time zone") from exc
+        if expires.tzinfo is None or expires <= datetime.now(timezone.utc):
+            raise HTTPException(400, "Guest expiration must be in the future with a time zone")
+        _require_agent_role(user=user, agent_id=body.target_agent_id, required_role="admin")
+
     if is_agent_disabled(_get_db(), agent_id):
         raise HTTPException(status_code=403, detail="Agent is disabled")
     try:
@@ -5729,7 +5751,7 @@ def revoke_agent_token_endpoint(
     """
     _require_agent_role(user=user, agent_id=agent_id, required_role="admin")
 
-    success = revoke_agent_token(_get_db(), token_id=token_id)
+    success = revoke_agent_token(_get_db(), issuer_agent_id=agent_id, token_id=token_id)
 
     if not success:
         raise HTTPException(status_code=404, detail="Token not found or already revoked")
@@ -5746,21 +5768,28 @@ def revoke_agent_token_endpoint(
             },
         )
 
+    from guest_routes import close_login_invitations
+
+    close_login_invitations(_get_db(), issuer_agent_id=agent_id, token_id=token_id)
     return {"ok": True, "token_id": token_id, "revoked": True}
 
 
-def get_agent(request: Request) -> AuthenticatedAgent:
-    """Dependency to authenticate agent-to-agent requests.
-
-    Expects Authorization: Bearer <agent_token>
-    """
-    auth = request.headers.get("authorization") or request.headers.get("Authorization")
-    if not auth or not auth.lower().startswith("bearer "):
+def get_agent(
+    request: Request,
+    target_agent_id: str = Header(..., alias="X-Target-Agent-Id", min_length=1),
+) -> AuthenticatedAgent:
+    """Delegation requires the target identity and its bearer token. Guest logins are separate."""
+    auth = request.headers.get("authorization", "")
+    if not auth.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer token")
     token = auth.split(" ", 1)[1].strip()
-    agent = authenticate_agent_token(_get_db(), token)
+    if not target_agent_id.strip():
+        raise HTTPException(400, "Target agent identity required")
+    agent = authenticate_agent_token(_get_db(), token, target_agent_id=target_agent_id.strip())
     if not agent:
         raise HTTPException(status_code=401, detail="Invalid or expired agent token")
+    if "live_guest" in agent.scopes:
+        raise HTTPException(status_code=403, detail="Guest logins cannot access delegated resources")
     return agent
 
 
@@ -5771,6 +5800,7 @@ def get_agent(request: Request) -> AuthenticatedAgent:
 
 # Standard scopes for agent-to-agent delegation
 AGENT_SCOPES = {
+    "live_guest": "Join explicit invitations for one space. No delegation or general resource access.",
     "read_memories": "Read memories from the issuing agent",
     "read_events": "Read events from the issuing agent",
     "write_events": "Create events for the issuing agent",
@@ -5955,6 +5985,8 @@ def delegate_write_event(
     """Create an event for the issuing agent (requires write_events scope)."""
     _require_agent_scope(agent, "write_events")
     _check_agent_space(agent, body.space_id)
+    if body.type.startswith("guest."):
+        raise HTTPException(403, "Guest events require a session invitation")
 
     event_id = str(uuid.uuid4())
     db = _get_db()

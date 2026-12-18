@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import requests
 from agent_hub.livekit_tokens import (
@@ -507,6 +507,7 @@ def hub_ingest_transcript(
     participant_identity: str | None = None,
     input_modality: str = "voice",
     session_id: str | None = None,
+    occurred_at: str,
 ) -> str:
     """Send a transcript chunk to the Hub for persistence.
 
@@ -527,7 +528,7 @@ def hub_ingest_transcript(
             "source": "livekit_agent_worker",
             "input_modality": input_modality,
             "session_id": session_id,
-            "occurred_at": _isoformat_utc(),
+            "occurred_at": occurred_at,
             "occurrence_time_basis": "transcript_produced_at",
         },
         session_id=session_id,
@@ -1405,6 +1406,30 @@ def _resolve_persona(*, agent_id: str | None, space_id: str, session_id: str | N
     )
 
 
+async def _play_guest(room: rtc.Room, iid: str, claim: dict) -> None:
+    """Read exactly the claimed guest text. Never inject a guest into the human conversation."""
+    from contextlib import AsyncExitStack
+
+    from livekit.agents import inference
+
+    async with AsyncExitStack() as stack:
+        tts = inference.TTS(model="deepgram/aura-2", voice=claim["voice"], language="en")
+        stack.push_async_callback(tts.aclose)
+        source = rtc.AudioSource(tts.sample_rate, tts.num_channels, queue_size_ms=200)
+        stack.push_async_callback(source.aclose)
+        track = rtc.LocalAudioTrack.create_audio_track(f"guest:{iid}", source)
+        publication = await room.local_participant.publish_track(
+            track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_UNKNOWN),
+        )
+        stack.push_async_callback(room.local_participant.unpublish_track, publication.sid)
+        stack.callback(source.clear_queue)
+        await publication.wait_for_subscription()
+        async with tts.synthesize(claim["text"]) as stream:
+            async for packet in stream:
+                await source.capture_frame(packet.frame)
+        await source.wait_for_playout()
+
+
 # Agent name for explicit dispatch - must match the name in tokens minted by Hub API
 AGENT_NAME = livekit_agent_name()
 
@@ -1485,6 +1510,8 @@ async def forge_agent(ctx: agents.JobContext):
 
     def on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
         """Handle participant disconnection - disconnect agent if no humans remain."""
+        if participant.identity == expected_participant_identity:
+            _stop_guests()
         if not should_disconnect_on_empty:
             return
 
@@ -1516,6 +1543,7 @@ async def forge_agent(ctx: agents.JobContext):
         # Small delay to allow any final cleanup.
         await asyncio.sleep(AGENT_DISCONNECT_DELAY_SECONDS)
         failures: list[Exception] = []
+        await _drain_turns()
         try:
             await _emit_worker_health("closing")
         except Exception as exc:
@@ -1594,130 +1622,74 @@ async def forge_agent(ctx: agents.JobContext):
     # Wire up transcript ingestion - forward conversation items to Hub
     from livekit.agents.voice import ConversationItemAddedEvent, UserInputTranscribedEvent
 
-    def on_conversation_item_added(event: ConversationItemAddedEvent) -> None:
-        """Forward transcript chunks to the Hub for persistence."""
-        item = event.item
-        # Only process ChatMessage items, skip type discriminators
-        if not hasattr(item, "role") or not hasattr(item, "text_content"):
-            return
+    # Record the occurrence before scheduling I/O. Serialize only transcript writes
+    # so a slow classification cannot delay the next turn or the realtime audio loop.
+    turn_writes: set[asyncio.Task] = set()
+    transcript_order = asyncio.Lock()
 
-        role = item.role
-        text = item.text_content
-
-        # Only ingest assistant messages here. User voice transcripts are handled
-        # via UserInputTranscribedEvent so we can attach speaker_id.
-        if role != "assistant" or not text:
-            return
-
-        logger.debug("Conversation item (%s)", role)
+    async def _persist_turn(text: str, role: str, sender: str | None, modality: str, occurred_at: str) -> None:
+        source = "livekit_typed_chat" if modality == "text" else f"livekit_{role}_voice"
         try:
-            source_event_id = hub_ingest_transcript(
-                space_id=space_id,
-                text=text,
-                role=role,
-                participant_identity=None,
-                input_modality="voice",
-                session_id=session_id,
-            )
+            async with transcript_order:
+                event_id = await asyncio.to_thread(
+                    hub_ingest_transcript, space_id=space_id, text=text, role=role,
+                    participant_identity=sender, input_modality=modality, session_id=session_id,
+                    occurred_at=occurred_at,
+                )
         except Exception as exc:
-            _create_background_task(
-                _report_worker_error(
-                    operation="transcript.ingest.assistant_voice",
-                    code="transcript_ingest_failed",
-                    error=exc,
-                    retryable=True,
-                ),
-                operation="worker.error.transcript_ingest",
+            await _report_worker_error(
+                operation=f"transcript.ingest.{role}_{modality}", code="transcript_ingest_failed",
+                error=exc, retryable=True,
             )
-            raise
-        if AUTOSAVE_EPISODIC_MEMORIES:
-            # Auto-save as episodic memory
-            if source_event_id and source_event_id != "privacy_mode":
-                for classification in classify_memory_for_capture(
-                    text=text,
-                    modality="audio",
-                    source_event_id=source_event_id,
-                    actor_type="agent",
-                    source="livekit_assistant_voice",
-                    space_id=space_id,
-                    session_id=session_id,
-                    room_name=ctx.room.name,
-                    worker_version=worker_version,
-                ):
-                    _create_memory_with_error_event(
-                        space_id=space_id,
-                        content=text,
-                        tier=classification.kind,
-                        metadata={
-                            "role": role,
-                            "input_modality": "voice",
-                            "room_name": ctx.room.name,
-                            "room_session_id": room_session_id,
-                            "memory_classification": classification.as_metadata(),
-                        },
-                        source_event_id=source_event_id,
-                        session_id=session_id,
-                    )
+            return
+        if not AUTOSAVE_EPISODIC_MEMORIES or not event_id or event_id == "privacy_mode":
+            return
+        try:
+            classifications = await asyncio.to_thread(
+                classify_memory_for_capture, text=text, modality="text" if modality == "text" else "audio",
+                source_event_id=event_id, actor_type="agent" if role == "assistant" else "user",
+                source=source, space_id=space_id, session_id=session_id, room_name=ctx.room.name,
+                worker_version=worker_version,
+            )
+            for classification in classifications:
+                await asyncio.to_thread(
+                    hub_create_memory, space_id=space_id, content=text, tier=classification.kind,
+                    metadata={
+                        "role": role, "input_modality": modality, "room_name": ctx.room.name,
+                        "room_session_id": room_session_id,
+                        **({"participant_identity": sender} if role == "user" else {}),
+                        "memory_classification": classification.as_metadata(),
+                    },
+                    source_event_id=event_id, session_id=session_id,
+                )
+        except Exception as exc:
+            await _report_worker_error(
+                operation="memory.ingest", code="memory_ingest_failed", error=exc, retryable=True,
+            )
+
+    def _queue_turn(text: str, role: str, sender: str | None, modality: str) -> None:
+        task = _create_background_task(
+            _persist_turn(text, role, sender, modality, _isoformat_utc()), operation="turn.persist",
+        )
+        turn_writes.add(task)
+        task.add_done_callback(turn_writes.discard)
+
+    async def _drain_turns() -> None:
+        if turn_writes:
+            await asyncio.gather(*tuple(turn_writes), return_exceptions=True)
+
+    ctx.add_shutdown_callback(_drain_turns)
+
+    def on_conversation_item_added(event: ConversationItemAddedEvent) -> None:
+        item = event.item
+        if getattr(item, "role", None) == "assistant" and getattr(item, "text_content", None):
+            _queue_turn(item.text_content, "assistant", None, "voice")
 
     session.on("conversation_item_added", on_conversation_item_added)
 
     def on_user_input_transcribed(event: UserInputTranscribedEvent) -> None:
-        """Ingest final user voice transcripts with speaker identity."""
-        if not event.is_final:
-            return
-        text = str(event.transcript or "").strip()
-        if not text:
-            return
-
-        participant_identity = str(event.speaker_id or "").strip() or None
-        try:
-            source_event_id = hub_ingest_transcript(
-                space_id=space_id,
-                text=text,
-                role="user",
-                participant_identity=participant_identity,
-                input_modality="voice",
-                session_id=session_id,
-            )
-        except Exception as exc:
-            _create_background_task(
-                _report_worker_error(
-                    operation="transcript.ingest.user_voice",
-                    code="transcript_ingest_failed",
-                    error=exc,
-                    retryable=True,
-                ),
-                operation="worker.error.transcript_ingest",
-            )
-            raise
-        if AUTOSAVE_EPISODIC_MEMORIES:
-            if source_event_id and source_event_id != "privacy_mode":
-                for classification in classify_memory_for_capture(
-                    text=text,
-                    modality="audio",
-                    source_event_id=source_event_id,
-                    actor_type="user",
-                    source="livekit_user_voice",
-                    space_id=space_id,
-                    session_id=session_id,
-                    room_name=ctx.room.name,
-                    worker_version=worker_version,
-                ):
-                    _create_memory_with_error_event(
-                        space_id=space_id,
-                        content=text,
-                        tier=classification.kind,
-                        metadata={
-                            "role": "user",
-                            "input_modality": "voice",
-                            "room_name": ctx.room.name,
-                            "room_session_id": room_session_id,
-                            "participant_identity": participant_identity,
-                            "memory_classification": classification.as_metadata(),
-                        },
-                        source_event_id=source_event_id,
-                        session_id=session_id,
-                    )
+        if event.is_final and (text := str(event.transcript or "").strip()):
+            _queue_turn(text, "user", str(event.speaker_id or "").strip() or None, "voice")
 
     session.on("user_input_transcribed", on_user_input_transcribed)
 
@@ -1791,7 +1763,8 @@ async def forge_agent(ctx: agents.JobContext):
             state=state,
         )
         event_id = _require_runtime_text(
-            hub_ingest_event(
+            await asyncio.to_thread(
+                hub_ingest_event,
                 space_id=space_id,
                 event_type="worker.health",
                 payload=payload,
@@ -1802,10 +1775,12 @@ async def forge_agent(ctx: agents.JobContext):
         await _publish_room_payload({**payload, "event_id": event_id})
         return event_id
 
-    def _create_background_task(coro: Any, *, operation: str) -> None:
+    def _create_background_task(coro: Any, *, operation: str) -> asyncio.Task:
         task = asyncio.create_task(coro)
 
         def _log_task_failure(completed: asyncio.Task) -> None:
+            if completed.cancelled():
+                return
             try:
                 completed.result()
             except Exception as exc:
@@ -1813,20 +1788,7 @@ async def forge_agent(ctx: agents.JobContext):
 
         task.add_done_callback(_log_task_failure)
 
-    def _create_memory_with_error_event(**kwargs: Any) -> PendingMemorySubmission:
-        try:
-            return hub_create_memory(**kwargs)
-        except Exception as exc:
-            _create_background_task(
-                _report_worker_error(
-                    operation="memory.ingest",
-                    code="memory_ingest_failed",
-                    error=exc,
-                    retryable=True,
-                ),
-                operation="worker.error.memory_ingest",
-            )
-            raise
+        return task
 
     async def _retain_visual_observation(observation: str, source_event_id: str) -> None:
         classifications = await asyncio.to_thread(
@@ -1877,7 +1839,8 @@ async def forge_agent(ctx: agents.JobContext):
             "invalidated_count": invalidated_count,
             "invalidated_at": _isoformat_utc(),
         }
-        event_id = hub_ingest_event(
+        event_id = await asyncio.to_thread(
+            hub_ingest_event,
             space_id=space_id,
             event_type="visual.observation_invalidated",
             payload=payload,
@@ -1928,7 +1891,8 @@ async def forge_agent(ctx: agents.JobContext):
                 "error": exc.code,
                 "rejected_at": _isoformat_utc(),
             }
-            hub_ingest_event(
+            await asyncio.to_thread(
+                hub_ingest_event,
                 space_id=space_id,
                 event_type="visual.observation_rejected",
                 payload=rejection_payload,
@@ -1955,7 +1919,8 @@ async def forge_agent(ctx: agents.JobContext):
 
         if not observation:
             logger.info("Ignoring visual_observation from %s without analyzed observation text", sender)
-            hub_ingest_event(
+            await asyncio.to_thread(
+                hub_ingest_event,
                 space_id=space_id,
                 event_type="visual.artifact_reference",
                 payload={
@@ -1982,7 +1947,8 @@ async def forge_agent(ctx: agents.JobContext):
             return {"ok": False, "error": "camera_enabled_but_visual_analysis_unavailable"}
 
         observation = observation[:800]
-        source_event_id = hub_ingest_event(
+        source_event_id = await asyncio.to_thread(
+            hub_ingest_event,
             space_id=space_id,
             event_type="visual.observation",
             payload={
@@ -2000,6 +1966,8 @@ async def forge_agent(ctx: agents.JobContext):
             },
             session_id=session_id,
         )
+        if generation != camera_generation:
+            return {"ok": False, "error": "camera_or_session_changed"}
         if source_event_id == "privacy_mode":
             await _publish_visual_observation_ack(
                 {"ok": False, "error": "privacy_mode", "visual_request_id": visual_request_id}
@@ -2116,7 +2084,8 @@ async def forge_agent(ctx: agents.JobContext):
         except LiveKitMessageValidationError as exc:
             if exc.code in {"stale_session", "stale_message"}:
                 await _invalidate_camera_observations(sender=sender, reason=f"rejected_{exc.code}")
-            hub_ingest_event(
+            await asyncio.to_thread(
+                hub_ingest_event,
                 space_id=space_id,
                 event_type="visual.camera_state_rejected",
                 payload={
@@ -2146,6 +2115,79 @@ async def forge_agent(ctx: agents.JobContext):
     ctx.room.on("track_unpublished", _on_camera_track_removed)
     ctx.room.on("track_muted", lambda participant, publication: _on_camera_track_removed(publication, participant))
 
+    # Only server packets can request a claim. The packet contains no words,
+    # credentials, identity assertion or voice choice from a room participant.
+    guest_floor = asyncio.Lock()
+    guest_jobs: dict[str, tuple[str, asyncio.Event, asyncio.Task]] = {}
+    guest_playback: dict[str, asyncio.Task] = {}
+
+    def _stop_guests(invitation_id: str | None = None) -> None:
+        # A thread doing the HTTP claim cannot be cancelled. Let it return
+        # and finish the receipt even if the listener interrupts mid-claim.
+        for eid, (iid, stopped, _) in tuple(guest_jobs.items()):
+            if invitation_id is None or iid == invitation_id:
+                stopped.set()
+                if eid in guest_playback:
+                    guest_playback[eid].cancel()
+
+    async def _drain_guests() -> None:
+        _stop_guests()
+        await asyncio.gather(*(job for _, _, job in guest_jobs.values()), return_exceptions=True)
+
+    ctx.add_shutdown_callback(_drain_guests)
+
+    def _on_speaking(event: Any) -> None:
+        if event.new_state == "speaking":
+            _stop_guests()
+
+    session.on("user_state_changed", _on_speaking)
+    session.on("agent_state_changed", _on_speaking)
+
+    async def _guest_speech(iid: str, eid: str, stopped: asyncio.Event) -> None:
+        base = f"/v1/sessions/{session_id}/guests/{iid}/speech/{eid}"
+        async with guest_floor:
+            if expected_participant_identity not in ctx.room.remote_participants:
+                return
+            claim = await asyncio.to_thread(
+                _post_hub_json, path=base + "/claim", operation="guest.claim", payload={}, timeout_seconds=15,
+            )
+            if not claim["claimed"]:
+                return
+            delivery = "interrupted"
+            try:
+                if (stopped.is_set() or expected_participant_identity not in ctx.room.remote_participants
+                        or session.user_state == "speaking" or session.agent_state == "speaking"):
+                    return
+                guest_playback[eid] = asyncio.create_task(_play_guest(ctx.room, iid, claim))
+                await guest_playback[eid]
+                delivery = "played"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                delivery = "failed"
+                await _report_worker_error(
+                    operation="guest.speech", code="guest_playback_failed", error=exc, retryable=False,
+                )
+            finally:
+                guest_playback.pop(eid, None)
+                await asyncio.to_thread(
+                    _post_hub_json, path=base + "/finish", operation="guest.finish", payload={"delivery": delivery},
+                )
+
+    def _guest_packet(data: rtc.DataPacket, msg: dict) -> None:
+        if data.participant is not None or msg.get("session_id") != session_id:
+            return
+        iid = str(UUID(msg["invitation_id"]))
+        if msg.get("type") == "guest.removed":
+            _stop_guests(iid)
+        elif msg.get("type") == "guest.speech":
+            eid = str(UUID(msg["event_id"]))
+            if eid not in guest_jobs:
+                stopped = asyncio.Event()
+                job = _create_background_task(_guest_speech(iid, eid, stopped), operation="guest.speech")
+                guest_jobs[eid] = iid, stopped, job
+                job.add_done_callback(lambda _: guest_jobs.pop(eid, None))
+
     @ctx.room.on("data_received")
     def on_data_received(data: rtc.DataPacket) -> None:
         """Handle typed chat messages from participants.
@@ -2160,6 +2202,9 @@ async def forge_agent(ctx: agents.JobContext):
             if not isinstance(msg, dict):
                 raise WorkerContractError("LiveKit data message must be a JSON object")
             msg_type = str(msg.get("type") or "").strip()
+            if getattr(data, "topic", None) == "marvain.guest":
+                _guest_packet(data, msg)
+                return
             sender = _require_runtime_text(
                 getattr(data.participant, "identity", None),
                 "LiveKit data sender identity",
@@ -2210,44 +2255,8 @@ async def forge_agent(ctx: agents.JobContext):
 
             logger.info("Received typed chat for the active session")
 
-            # Ingest to Hub for persistence
-            source_event_id = hub_ingest_transcript(
-                space_id=space_id,
-                text=text,
-                role="user",
-                participant_identity=sender,
-                input_modality="text",
-                session_id=session_id,
-            )
-            if AUTOSAVE_EPISODIC_MEMORIES:
-                # Auto-save as episodic memory
-                if source_event_id and source_event_id != "privacy_mode":
-                    for classification in classify_memory_for_capture(
-                        text=text,
-                        modality="text",
-                        source_event_id=source_event_id,
-                        actor_type="user",
-                        source="livekit_typed_chat",
-                        space_id=space_id,
-                        session_id=session_id,
-                        room_name=ctx.room.name,
-                        worker_version=worker_version,
-                    ):
-                        _create_memory_with_error_event(
-                            space_id=space_id,
-                            content=text,
-                            tier=classification.kind,
-                            metadata={
-                                "role": "user",
-                                "input_modality": "text",
-                                "room_name": ctx.room.name,
-                                "room_session_id": room_session_id,
-                                "participant_identity": sender,
-                                "memory_classification": classification.as_metadata(),
-                            },
-                            source_event_id=source_event_id,
-                            session_id=session_id,
-                        )
+            _stop_guests()
+            _queue_turn(text, "user", sender, "text")
 
             # Inject the typed message into the agent's conversation
             # Use generate_reply with the user's text as instructions

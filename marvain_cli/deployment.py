@@ -66,16 +66,9 @@ def _require_builder(profile: str, region: str) -> None:
         raise ConfigError("Select the Marvain release builder's EC2 instance role profile")
 
 
-def room_dispatches(*, ctx: Any, room: str) -> dict[str, Any]:
-    """Read the provider's job assignments for one exact room, without participant metadata."""
-    import asyncio
-
-    from livekit import api
-
+def _livekit_connection(ctx: Any) -> tuple[str, str, str]:
     from marvain_cli.ops import _fetch_secret_json, aws_stack_outputs
 
-    if not room.strip():
-        raise ConfigError("An exact LiveKit room is required")
     outputs = aws_stack_outputs(ctx, dry_run=False)
     url, arn = outputs.get("LiveKitUrl"), outputs.get("LiveKitSecretArn")
     if not url or not arn:
@@ -83,9 +76,38 @@ def room_dispatches(*, ctx: Any, room: str) -> dict[str, Any]:
     credentials = _fetch_secret_json(arn, ctx.env.aws_profile, ctx.env.aws_region)
     if not credentials.get("api_key") or not credentials.get("api_secret"):
         raise ConfigError("The selected LiveKit credential is incomplete")
+    return url, credentials["api_key"], credentials["api_secret"]
+
+
+def live_occupancy(*, ctx: Any) -> dict[str, int]:
+    """Count occupied rooms on the configured LiveKit project without displaying identities."""
+    import asyncio
+
+    from livekit import api
+
+    async def occupancy():
+        async with api.LiveKitAPI(*_livekit_connection(ctx)) as client:
+            result = await client.room.list_rooms(api.ListRoomsRequest())
+            return {"occupied_rooms": sum(room.num_participants > 0 for room in result.rooms),
+                    "participants": sum(room.num_participants for room in result.rooms)}
+
+    try:
+        return asyncio.run(occupancy())
+    except api.TwirpError as exc:
+        raise ConfigError(f"Cannot determine LiveKit occupancy ({exc.code})") from None
+
+
+def room_dispatches(*, ctx: Any, room: str) -> dict[str, Any]:
+    """Read the provider's job assignments for one exact room, without participant metadata."""
+    import asyncio
+
+    from livekit import api
+
+    if not room.strip():
+        raise ConfigError("An exact LiveKit room is required")
 
     async def read_assignments() -> list[dict[str, Any]]:
-        async with api.LiveKitAPI(url, credentials["api_key"], credentials["api_secret"]) as client:
+        async with api.LiveKitAPI(*_livekit_connection(ctx)) as client:
             dispatches = await client.agent_dispatch.list_dispatch(room)
             return [
                 {

@@ -596,6 +596,12 @@ marvain gui logs --lines 100
 - PID file: `.marvain-gui.pid` (in repo root)
 - Log file: `.marvain-gui.log` (in repo root)
 
+## Invite a guest AI
+
+Use **Live Session → Guest AIs** to invite a registered AI to speak, hear
+the microphone or see the camera for one session. Each permission starts
+off. See the [host controls, MCP connector and API contract](docs/live-guests.md).
+
 ## Run the realtime agent worker (local)
 
 The agent worker is a fully functional LiveKit voice agent that connects to OpenAI's

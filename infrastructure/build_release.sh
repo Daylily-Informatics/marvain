@@ -5,7 +5,7 @@ release=${1:?numeric release tag}
 builder=${2:?approved Marvain builder instance ID}
 builder_role=${3:?EC2 builder role ARN}
 worker_repository=${4:?worker ECR URI}
-recognition_repository=${5:?recognition ECR URI}
+recognition_repository=${5:?recognition ECR URI or --keep-recognition}
 [[ $release =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected numeric release" >&2; exit 2; }
 cd "/home/ubuntu/marvain-$release"
 export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_MARVAIN="$release"
@@ -20,11 +20,13 @@ marvain --json deployment publish-image --target-profile marvain-builder --targe
   --repository-uri "$worker_repository" \
   --release-version ${release} --source-dir /home/ubuntu/marvain-${release} --image-kind worker \
   > /home/ubuntu/marvain-${release}-worker-build.log 2>&1
-marvain --json deployment publish-image --target-profile marvain-builder --target-region "$AWS_REGION" \
-  --builder-instance-id "$builder" \
-  --repository-uri "$recognition_repository" \
-  --release-version ${release} --source-dir /home/ubuntu/marvain-${release} --image-kind recognition \
-  > /home/ubuntu/marvain-${release}-recognition-build.log 2>&1
+if [[ $recognition_repository != --keep-recognition ]]; then
+  marvain --json deployment publish-image --target-profile marvain-builder --target-region "$AWS_REGION" \
+    --builder-instance-id "$builder" \
+    --repository-uri "$recognition_repository" \
+    --release-version ${release} --source-dir /home/ubuntu/marvain-${release} --image-kind recognition \
+    > /home/ubuntu/marvain-${release}-recognition-build.log 2>&1
+fi
 marvain --profile marvain-builder config init --write /home/ubuntu/marvain-${release}-build.yaml --env prod --region "$AWS_REGION" --stack marvain4-prod
 # Package the canonical template pack at the Lambda layer path from this same release.
 mkdir -p layers/shared/tapdb_templates

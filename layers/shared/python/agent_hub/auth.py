@@ -456,11 +456,12 @@ def authenticate_agent_token(
     )
 
 
-def revoke_agent_token(db: RdsData, token_id: str) -> bool:
+def revoke_agent_token(db: RdsData, *, issuer_agent_id: str, token_id: str) -> bool:
     """Revoke an agent token.
 
     Args:
         db: Database connection
+        issuer_agent_id: Agent whose administrator authorized revocation
         token_id: The token ID to revoke
 
     Returns:
@@ -471,10 +472,11 @@ def revoke_agent_token(db: RdsData, token_id: str) -> bool:
         UPDATE agent_tokens
         SET revoked_at = NOW()
         WHERE token_id = :token_id::uuid
+          AND issuer_agent_id = :issuer_agent_id::uuid
           AND revoked_at IS NULL
         RETURNING token_id::TEXT as token_id
         """,
-        {"token_id": token_id},
+        {"token_id": token_id, "issuer_agent_id": issuer_agent_id},
     )
     return len(rows) > 0
 
